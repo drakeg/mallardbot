@@ -1,0 +1,390 @@
+"""MallardBot: model-independent, self-hosted multi-agent assistant."""
+import json
+import os
+import re
+import time
+from collections import defaultdict, deque
+from urllib.parse import urlparse
+import httpx
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from sqlalchemy import select, func, text, delete
+from sqlalchemy.orm import Session
+from .db import SessionLocal, IS_SQLITE, User, LoginSession, Provider, Agent, Chat, Message, Setting, Audit, now
+from .security import decrypt, encrypt, hash_password, valid_password, new_session, token_hash
+
+app = FastAPI(title="MallardBot", version="0.1.0", docs_url=None, redoc_url=None)
+STATIC = os.path.join(os.path.dirname(__file__), "..", "static")
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+ATTEMPTS = defaultdict(deque)
+COOKIE_NAME = "mallardbot_session"
+
+class Credentials(BaseModel):
+    username: str = Field(min_length=3, max_length=80, pattern=r"^[A-Za-z0-9_.-]+$")
+    password: str = Field(min_length=12, max_length=200)
+
+class ProviderPayload(BaseModel):
+    name: str = Field(min_length=2, max_length=80)
+    base_url: str = Field(max_length=500)
+    api_key: str | None = Field(default=None, max_length=5000)
+    enabled: bool = True
+
+class AgentPayload(BaseModel):
+    name: str = Field(min_length=2, max_length=80)
+    description: str = Field(default="", max_length=1500)
+    instructions: str = Field(min_length=1, max_length=16000)
+    provider_id: int
+    model: str = Field(min_length=1, max_length=200)
+    temperature: float = Field(default=0.7, ge=0, le=2)
+    enabled: bool = True
+
+class MessagePayload(BaseModel):
+    content: str = Field(min_length=1, max_length=20000)
+
+class ChatPayload(BaseModel):
+    agent_id: int
+
+class SettingsPayload(BaseModel):
+    site_name: str = Field(min_length=2, max_length=80)
+    accent_color: str = Field(pattern=r"^#[0-9a-fA-F]{6}$")
+
+class UserPayload(Credentials):
+    role: str = Field(default="member", pattern=r"^(member|admin)$")
+
+class UserUpdate(BaseModel):
+    role: str = Field(pattern=r"^(member|admin)$")
+    enabled: bool
+
+class ChangePassword(BaseModel):
+    old_password: str
+    new_password: str = Field(min_length=12, max_length=200)
+
+def db_session():
+    with SessionLocal() as db:
+        yield db
+
+def audit(db, actor, action, details=""):
+    db.add(Audit(actor_id=actor, action=action, details=details[:1000]))
+
+def fail(status, message):
+    raise HTTPException(status, message)
+
+def cookie_response(response, token, request):
+    secure = os.getenv("MALLARDBOT_SECURE_COOKIE", "0") == "1" or request.url.scheme == "https"
+    response.set_cookie(COOKIE_NAME, token, max_age=604800, httponly=True, secure=secure, samesite="strict", path="/")
+
+def current_auth(request: Request, db: Session = Depends(db_session)):
+    token = request.cookies.get(COOKIE_NAME, "")
+    if not token:
+        fail(401, "Sign in to continue")
+    sess = db.scalar(select(LoginSession).where(LoginSession.token_hash == token_hash(token)))
+    if not sess or sess.revoked or sess.expires_at <= now():
+        fail(401, "Session expired. Sign in again.")
+    user = db.get(User, sess.user_id)
+    if not user or not user.enabled:
+        fail(401, "Account unavailable")
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        if request.headers.get("x-csrf-token") != sess.csrf_token:
+            fail(403, "Request verification failed. Reload and try again.")
+    return user, sess
+
+def auth_admin(auth=Depends(current_auth)):
+    user, sess = auth
+    if user.role not in ("owner", "admin"):
+        fail(403, "Administrator access required")
+    return auth
+
+def owner_only(auth=Depends(current_auth)):
+    if auth[0].role != "owner":
+        fail(403, "Owner access required")
+    return auth
+
+def user_json(u):
+    return {"id": u.id, "username": u.username, "role": u.role, "enabled": u.enabled}
+
+def provider_json(p):
+    return {"id": p.id, "name": p.name, "base_url": p.base_url, "has_key": bool(p.encrypted_key), "enabled": p.enabled}
+
+def agent_json(a):
+    return {"id": a.id, "name": a.name, "description": a.description, "instructions": a.instructions, "model": a.model, "provider_id": a.provider_id, "temperature": a.temperature, "enabled": a.enabled}
+
+def validate_endpoint(url):
+    u = urlparse(url)
+    if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password or u.query or u.fragment or u.path not in ("", "/", "/v1", "/v1/"):
+        fail(422, "Use an http(s) provider endpoint such as http://localhost:11434/v1 or https://host/v1")
+    if u.scheme == "http" and u.hostname not in ("localhost", "127.0.0.1", "::1", "host.docker.internal") and not (u.hostname.endswith(".local")):
+        fail(422, "Plain HTTP is restricted to local hosts. Use HTTPS for remote servers.")
+    return url.rstrip("/")
+
+def public_settings(db):
+    return {"site_name": (db.get(Setting, "site_name") or Setting(value="MallardBot")).value,
+            "accent_color": (db.get(Setting, "accent_color") or Setting(value="#5bd5bd")).value}
+
+@app.get("/")
+def index():
+    return FileResponse(os.path.join(STATIC, "index.html"))
+
+@app.get("/healthz")
+def health():
+    return {"status": "ok"}
+
+@app.get("/api/state")
+def state(request: Request, db: Session = Depends(db_session)):
+    claimed = db.scalar(select(func.count(User.id))) > 0
+    base = {"claimed": claimed, "branding": public_settings(db), "user": None}
+    token = request.cookies.get(COOKIE_NAME, "")
+    if token:
+        sess = db.scalar(select(LoginSession).where(LoginSession.token_hash == token_hash(token), LoginSession.revoked == False))
+        user = db.get(User, sess.user_id) if sess and sess.expires_at > now() else None
+        if user and user.enabled:
+            base["user"] = user_json(user)
+            base["csrf"] = sess.csrf_token
+            base["agents"] = [agent_json(a) for a in db.scalars(select(Agent).where(Agent.enabled == True).order_by(Agent.id)).all()]
+            base["chats"] = [{"id": c.id, "title": c.title, "agent_id": c.agent_id} for c in db.scalars(select(Chat).where(Chat.user_id == user.id).order_by(Chat.id.desc())).all()]
+    return base
+
+@app.post("/api/bootstrap", status_code=201)
+def bootstrap(payload: Credentials, request: Request, response: Response, db: Session = Depends(db_session)):
+    # Atomic one-owner claim. SQLite transaction obtains a write lock before reading.
+    try:
+        if IS_SQLITE:
+            db.execute(text("BEGIN IMMEDIATE"))
+        if db.scalar(select(func.count(User.id))) != 0:
+            fail(409, "This installation has already been claimed")
+        user = User(username=payload.username.strip(), password_hash=hash_password(payload.password), role="owner")
+        db.add(user)
+        db.flush()
+        db.add(Provider(name="Local Ollama", base_url="http://127.0.0.1:11434/v1"))
+        db.add(Setting(key="site_name", value="MallardBot"))
+        db.add(Setting(key="accent_color", value="#5bd5bd"))
+        token, h, csrf, expires = new_session()
+        db.add(LoginSession(user_id=user.id, token_hash=h, csrf_token=csrf, expires_at=expires))
+        audit(db, user.id, "installation.claimed")
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
+    cookie_response(response, token, request)
+    return {"user": user_json(user)}
+
+@app.post("/api/login")
+def login(payload: Credentials, request: Request, response: Response, db: Session = Depends(db_session)):
+    key = request.client.host if request.client else "unknown"
+    bucket = ATTEMPTS[key]
+    cutoff = time.monotonic() - 300
+    while bucket and bucket[0] < cutoff: bucket.popleft()
+    if len(bucket) >= 10:
+        fail(429, "Too many attempts. Try again in five minutes.")
+    user = db.scalar(select(User).where(User.username == payload.username))
+    if not user or not user.enabled or not valid_password(payload.password, user.password_hash):
+        bucket.append(time.monotonic())
+        fail(401, "Incorrect username or password")
+    bucket.clear()
+    token, h, csrf, expires = new_session()
+    db.add(LoginSession(user_id=user.id, token_hash=h, csrf_token=csrf, expires_at=expires))
+    audit(db, user.id, "session.login")
+    db.commit()
+    cookie_response(response, token, request)
+    return {"user": user_json(user)}
+
+@app.post("/api/logout")
+def logout(response: Response, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    auth[1].revoked = True
+    audit(db, auth[0].id, "session.logout")
+    db.commit()
+    response.delete_cookie(COOKIE_NAME, path="/")
+    return {"ok": True}
+
+@app.post("/api/profile/password")
+def change_password(payload: ChangePassword, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    u = auth[0]
+    if not valid_password(payload.old_password, u.password_hash):
+        fail(403, "Current password is incorrect")
+    u.password_hash = hash_password(payload.new_password)
+    db.execute(delete(LoginSession).where(LoginSession.user_id == u.id, LoginSession.id != auth[1].id))
+    audit(db, u.id, "profile.password.changed")
+    db.commit()
+    return {"ok": True}
+
+@app.get("/api/providers")
+def get_providers(auth=Depends(current_auth), db: Session = Depends(db_session)):
+    return [provider_json(p) for p in db.scalars(select(Provider).order_by(Provider.id)).all()]
+
+@app.post("/api/providers", status_code=201)
+def create_provider(payload: ProviderPayload, auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    p = Provider(name=payload.name, base_url=validate_endpoint(payload.base_url), encrypted_key=encrypt(payload.api_key or ""), enabled=payload.enabled)
+    db.add(p); db.flush(); audit(db, auth[0].id, "provider.created", str(p.id)); db.commit()
+    return provider_json(p)
+
+@app.put("/api/providers/{provider_id}")
+def update_provider(provider_id: int, payload: ProviderPayload, auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    p = db.get(Provider, provider_id)
+    if not p: fail(404, "Provider not found")
+    p.name = payload.name; p.base_url = validate_endpoint(payload.base_url); p.enabled = payload.enabled
+    if payload.api_key is not None:
+        p.encrypted_key = encrypt(payload.api_key)
+    audit(db, auth[0].id, "provider.updated", str(p.id)); db.commit()
+    return provider_json(p)
+
+@app.delete("/api/providers/{provider_id}")
+def delete_provider(provider_id: int, auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    p = db.get(Provider, provider_id)
+    if not p: fail(404, "Provider not found")
+    if db.scalar(select(func.count(Agent.id)).where(Agent.provider_id == p.id)):
+        fail(409, "Reassign or remove agents using this provider first")
+    db.delete(p); audit(db, auth[0].id, "provider.deleted", str(provider_id)); db.commit()
+    return {"ok": True}
+
+@app.get("/api/providers/{provider_id}/models")
+async def models(provider_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    p = db.get(Provider, provider_id)
+    if not p or not p.enabled: fail(404, "Provider unavailable")
+    headers = {"Authorization": f"Bearer {decrypt(p.encrypted_key)}"} if p.encrypted_key else {}
+    try:
+        async with httpx.AsyncClient(timeout=12, trust_env=False, follow_redirects=False) as client:
+            r = await client.get(p.base_url + "/models", headers=headers)
+            r.raise_for_status()
+            data = r.json()
+            return {"models": sorted([m["id"] for m in data.get("data", []) if isinstance(m, dict) and isinstance(m.get("id"), str)])}
+    except (httpx.HTTPError, ValueError, KeyError):
+        fail(502, "Model server unavailable. Confirm its address and that it is running.")
+
+@app.get("/api/agents")
+def get_agents(auth=Depends(current_auth), db: Session = Depends(db_session)):
+    return [agent_json(a) for a in db.scalars(select(Agent).order_by(Agent.id)).all()]
+
+@app.post("/api/agents", status_code=201)
+def create_agent(payload: AgentPayload, auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    if not db.get(Provider, payload.provider_id): fail(422, "Provider not found")
+    a = Agent(**payload.model_dump())
+    db.add(a); db.flush(); audit(db, auth[0].id, "agent.created", str(a.id)); db.commit()
+    return agent_json(a)
+
+@app.put("/api/agents/{agent_id}")
+def update_agent(agent_id: int, payload: AgentPayload, auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    a = db.get(Agent, agent_id)
+    if not a: fail(404, "Agent not found")
+    if not db.get(Provider, payload.provider_id): fail(422, "Provider not found")
+    for k,v in payload.model_dump().items(): setattr(a,k,v)
+    audit(db, auth[0].id, "agent.updated", str(a.id)); db.commit()
+    return agent_json(a)
+
+@app.delete("/api/agents/{agent_id}")
+def delete_agent(agent_id: int, auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    a = db.get(Agent, agent_id)
+    if not a: fail(404, "Agent not found")
+    if db.scalar(select(func.count(Chat.id)).where(Chat.agent_id == a.id)):
+        fail(409, "Agent has conversations. Disable it instead to preserve history.")
+    db.delete(a); audit(db, auth[0].id, "agent.deleted", str(agent_id)); db.commit()
+    return {"ok": True}
+
+@app.get("/api/chats")
+def get_chats(auth=Depends(current_auth), db: Session = Depends(db_session)):
+    return [{"id": c.id, "title": c.title, "agent_id": c.agent_id} for c in db.scalars(select(Chat).where(Chat.user_id == auth[0].id).order_by(Chat.id.desc())).all()]
+
+@app.post("/api/chats", status_code=201)
+def create_chat(payload: ChatPayload, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    a = db.get(Agent, payload.agent_id)
+    if not a or not a.enabled: fail(422, "Choose an active agent")
+    c = Chat(user_id=auth[0].id, agent_id=a.id)
+    db.add(c); db.commit()
+    return {"id": c.id, "agent_id": c.agent_id, "title": c.title}
+
+def own_chat(db, chat_id, user_id):
+    c = db.get(Chat, chat_id)
+    if not c or c.user_id != user_id: fail(404, "Conversation not found")
+    return c
+
+@app.get("/api/chats/{chat_id}")
+def read_chat(chat_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    c = own_chat(db, chat_id, auth[0].id)
+    messages = db.scalars(select(Message).where(Message.chat_id == c.id).order_by(Message.id)).all()
+    return {"id": c.id, "title": c.title, "agent_id": c.agent_id, "messages": [{"id": m.id, "role": m.role, "content": m.content} for m in messages]}
+
+@app.delete("/api/chats/{chat_id}")
+def delete_chat(chat_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    c = own_chat(db, chat_id, auth[0].id)
+    db.execute(delete(Message).where(Message.chat_id == c.id))
+    db.delete(c); db.commit()
+    return {"ok": True}
+
+@app.post("/api/chats/{chat_id}/messages")
+async def chat_message(chat_id: int, payload: MessagePayload, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    c = own_chat(db, chat_id, auth[0].id)
+    agent = db.get(Agent, c.agent_id)
+    provider = db.get(Provider, agent.provider_id) if agent else None
+    if not agent or not provider or not agent.enabled or not provider.enabled:
+        fail(409, "Agent or model provider is disabled")
+    prior = db.scalars(select(Message).where(Message.chat_id == c.id).order_by(Message.id.desc()).limit(24)).all()
+    context = [{"role": "system", "content": agent.instructions}]
+    context += [{"role": m.role, "content": m.content} for m in reversed(prior)]
+    context.append({"role": "user", "content": payload.content})
+    headers = {"Authorization": f"Bearer {decrypt(provider.encrypted_key)}"} if provider.encrypted_key else {}
+    try:
+        async with httpx.AsyncClient(timeout=120, trust_env=False, follow_redirects=False) as client:
+            r = await client.post(provider.base_url + "/chat/completions",
+                json={"model": agent.model, "messages": context, "temperature": agent.temperature, "stream": False}, headers=headers)
+        if r.status_code >= 400:
+            fail(502, f"Model server returned HTTP {r.status_code}. Check the model and provider settings.")
+        data = r.json()
+        content = data["choices"][0]["message"]["content"]
+        if not isinstance(content, str):
+            fail(502, "Model returned unsupported content")
+    except HTTPException:
+        raise
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError):
+        fail(502, "Unable to reach the model or parse its response. Check your provider settings.")
+    db.add(Message(chat_id=c.id, role="user", content=payload.content))
+    db.add(Message(chat_id=c.id, role="assistant", content=content))
+    if c.title == "New conversation":
+        c.title = payload.content[:75]
+    db.commit()
+    return {"role": "assistant", "content": content}
+
+@app.get("/api/settings")
+def get_settings(auth=Depends(current_auth), db: Session = Depends(db_session)):
+    return public_settings(db)
+
+@app.put("/api/settings")
+def update_settings(payload: SettingsPayload, auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    for k,v in payload.model_dump().items():
+        row = db.get(Setting, k)
+        if row: row.value = v
+        else: db.add(Setting(key=k, value=v))
+    audit(db, auth[0].id, "settings.updated")
+    db.commit()
+    return public_settings(db)
+
+@app.get("/api/users")
+def get_users(auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    return [user_json(u) for u in db.scalars(select(User).order_by(User.id)).all()]
+
+@app.post("/api/users", status_code=201)
+def add_user(payload: UserPayload, auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    if db.scalar(select(User).where(User.username == payload.username)):
+        fail(409, "Username already exists")
+    u = User(username=payload.username, password_hash=hash_password(payload.password), role=payload.role)
+    db.add(u); db.flush(); audit(db, auth[0].id, "user.created", str(u.id)); db.commit()
+    return user_json(u)
+
+@app.put("/api/users/{user_id}")
+def update_user(user_id: int, payload: UserUpdate, auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    u = db.get(User, user_id)
+    if not u: fail(404, "User not found")
+    if u.role == "owner": fail(403, "Owner account cannot be disabled or reassigned")
+    if u.id == auth[0].id and (not payload.enabled or payload.role != "admin"):
+        fail(409, "Cannot remove your own administrator access")
+    u.role = payload.role; u.enabled = payload.enabled
+    if not u.enabled:
+        db.execute(delete(LoginSession).where(LoginSession.user_id == u.id))
+    audit(db, auth[0].id, "user.updated", str(u.id)); db.commit()
+    return user_json(u)
+
+@app.get("/api/audit")
+def get_audit(auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    return [{"action": r.action, "actor_id": r.actor_id, "details": r.details, "created_at": r.created_at.isoformat()} for r in db.scalars(select(Audit).order_by(Audit.id.desc()).limit(100)).all()]
