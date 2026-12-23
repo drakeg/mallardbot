@@ -1,14 +1,15 @@
 # Delivery sprints
 
 ## Sprint 0 — Independent foundation (v0.1.0 candidate)
-Status: implemented, verification pending in CI and browser.
+Status: functional MVP verified locally, CI correction in PR.
 - [x] REA static reference investigation, evidence and license boundary
 - [x] Independent Python and web frontend scaffold
 - [x] Owner bootstrap, roles, sessions, CSRF, encrypted model secrets
 - [x] Models/providers, agent CRUD, conversation persistence, local model API
 - [x] Docker Compose, health check, docs, test suite and CI
-- [ ] Validate complete local browser owner → model → agent → chat workflow
-- [ ] Validate clean Docker build and successful GitHub Actions workflow
+- [x] Validate complete local browser owner → model → agent → chat workflow with live Ollama
+- [x] Validate clean Docker image build and healthy local HTTP server
+- [ ] Green GitHub Actions required checks after import-path correction
 - [ ] Test backup/restore and production PostgreSQL concurrency
 
 ## Sprint 1 — Tool-capable agents and usability

@@ -1,10 +1,13 @@
 # MallardBot
 
-Your agents. Your models. Your control.
-
 <!-- madmallard-badges:start -->
 ![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white) ![Docker Compose](https://img.shields.io/badge/Docker%20Compose-2496ED?logo=docker&logoColor=white) ![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white) ![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white)
+
+[![ci](https://github.com/drakeg/mallardbot/actions/workflows/ci.yml/badge.svg)](https://github.com/drakeg/mallardbot/actions/workflows/ci.yml) [![License](https://img.shields.io/github/license/drakeg/mallardbot)](https://github.com/drakeg/mallardbot/blob/HEAD/LICENSE) [![Issues](https://img.shields.io/github/issues/drakeg/mallardbot)](https://github.com/drakeg/mallardbot/issues) [![Pull requests](https://img.shields.io/github/issues-pr/drakeg/mallardbot)](https://github.com/drakeg/mallardbot/pulls)
 <!-- madmallard-badges:end -->
+
+
+Your agents. Your models. Your control.
 
 **MallardBot** is an independently developed, self-hosted AI agent workspace for people and small teams who want to use their **own models**. Connect any OpenAI-compatible endpoint, including Ollama, LM Studio, vLLM, llama.cpp, or a private inference gateway.
 
@@ -56,6 +59,7 @@ Provider URLs are administrator-configurable and must use HTTPS unless on a perm
 ```bash
 python -m pytest -q
 node --check static/app.js
+python scripts/browser_smoke.py  # macOS + Chrome + local Ollama qwen3:4b
 docker compose build
 ```
 
