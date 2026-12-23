@@ -156,7 +156,8 @@ def bootstrap(payload: Credentials, request: Request, response: Response, db: Se
         user = User(username=payload.username.strip(), password_hash=hash_password(payload.password), role="owner")
         db.add(user)
         db.flush()
-        db.add(Provider(name="Local Ollama", base_url="http://127.0.0.1:11434/v1"))
+        default_ollama = "http://host.docker.internal:11434/v1" if os.path.exists("/.dockerenv") else "http://127.0.0.1:11434/v1"
+        db.add(Provider(name="Local Ollama", base_url=default_ollama))
         db.add(Setting(key="site_name", value="MallardBot"))
         db.add(Setting(key="accent_color", value="#5bd5bd"))
         token, h, csrf, expires = new_session()
