@@ -9,7 +9,7 @@
 
 Your agents. Your models. Your control.
 
-**MallardBot** is an independently developed, self-hosted AI agent workspace for people and small teams who want to use their **own models**. Connect any OpenAI-compatible endpoint, including Ollama, LM Studio, vLLM, llama.cpp, or a private inference gateway.
+**MallardBot** is an independently developed, self-hosted AI agent workspace for people and small teams who want to use their **own models**. Connect any OpenAI-compatible endpoint, including Ollama, LM Studio, vLLM, llama.cpp, or a private inference gateway. Configure private LAN HTTP endpoints (RFC1918) or authenticated HTTPS servers without changing application code.
 
 ## Working MVP (v0.1.0)
 
@@ -33,7 +33,7 @@ This is a **chat-based agent workspace MVP**, not yet an autonomous computer-use
 docker compose up -d --build
 ```
 
-Open **http://localhost:8098** from the Docker host, create the first owner account, then go to **Models** and configure your endpoint. For Ollama on the Docker host use `http://host.docker.internal:11434/v1` (Ollama must be listening on an accessible host interface). For an installed Python environment use `http://127.0.0.1:11434/v1`.
+Open **http://localhost:8098** from the Docker host, create the first owner account, then go to **Models** and configure your endpoint. Inside Docker the first-run Ollama connection defaults to `http://host.docker.internal:11434/v1` (Ollama must be listening on an accessible host interface). For an installed Python environment use `http://127.0.0.1:11434/v1`.
 
 **Local Python development:**
 
@@ -50,7 +50,7 @@ Open the web app and complete first-run owner creation. Set up a model provider,
 
 The first owner claim is atomic for SQLite. Claim the server on a **private or local network** before opening it more broadly. The Docker Compose default binds **127.0.0.1**, never all interfaces. For LAN tests set `MALLARDBOT_BIND=0.0.0.0` and protect the network. Do not expose plain HTTP to the internet. Behind an HTTPS proxy set `MALLARDBOT_SECURE_COOKIE=1`.
 
-Provider URLs are administrator-configurable and must use HTTPS unless on a permitted local host. Provider credentials are encrypted with a key stored at `/data/encryption.key`, which **must** be backed up with the database. Never commit the data directory. Model servers must enforce their own network access. For remote model endpoints, use an HTTPS reverse proxy and authentication.
+Provider URLs are administrator-configurable and must use HTTPS unless on a permitted loopback address, RFC1918 private network, Docker host alias, or `.local` hostname. LAN HTTP is not encrypted; restrict those networks to trusted operators. Provider credentials are encrypted with a key stored at `/data/encryption.key`, which **must** be backed up with the database. Never commit the data directory. Model servers must enforce their own network access. For remote model endpoints, use an HTTPS reverse proxy and authentication.
 
 `DATABASE_URL` is an *infrastructure bootstrap* setting (default SQLite). PostgreSQL connection strings using `postgresql+psycopg://` are supported by SQLAlchemy, but production migration and concurrency validation are still pending. Avoid multiple app instances until migration strategy is released.
 

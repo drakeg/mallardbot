@@ -1,5 +1,6 @@
 """MallardBot: model-independent, self-hosted multi-agent assistant."""
 import json
+import ipaddress
 import os
 import re
 import time
@@ -114,8 +115,16 @@ def validate_endpoint(url):
     u = urlparse(url)
     if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password or u.query or u.fragment or u.path not in ("", "/", "/v1", "/v1/"):
         fail(422, "Use an http(s) provider endpoint such as http://localhost:11434/v1 or https://host/v1")
-    if u.scheme == "http" and u.hostname not in ("localhost", "127.0.0.1", "::1", "host.docker.internal") and not (u.hostname.endswith(".local")):
-        fail(422, "Plain HTTP is restricted to local hosts. Use HTTPS for remote servers.")
+    if u.scheme == "http":
+        try:
+            address = ipaddress.ip_address(u.hostname)
+            allowed_nets = [ipaddress.ip_network(n) for n in
+                ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7")]
+            private_address = any(address in subnet for subnet in allowed_nets)
+        except ValueError:
+            private_address = False
+        if not private_address and u.hostname not in ("localhost", "host.docker.internal") and not u.hostname.endswith(".local"):
+            fail(422, "Plain HTTP is restricted to loopback or private LAN models. Use HTTPS for remote servers.")
     return url.rstrip("/")
 
 def public_settings(db):

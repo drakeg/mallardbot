@@ -40,6 +40,8 @@ def test_02_model_and_agent_crud_and_security():
     p = r.json()
     assert p["has_key"] and "supersecret" not in str(p)
     assert "supersecret" not in str(client.get("/api/providers").json())
+    assert post(client, "/api/providers", {"name":"LAN Ollama","base_url":"http://192.168.10.8:11434/v1"}).status_code == 201
+    assert post(client, "/api/providers", {"name":"LAN inference","base_url":"http://10.24.1.12:3000/v1"}).status_code == 201
     assert post(client, "/api/providers", {"name":"Bad host","base_url":"http://169.254.169.254/v1"}).status_code == 422
     assert post(client, "/api/providers", {"name":"Bad URL","base_url":"file:///tmp"}).status_code == 422
     agent={"name":"Research","description":"Answers questions","instructions":"Be concise","provider_id":p["id"],"model":"local-test","temperature":0.3,"enabled":True}

@@ -2,7 +2,7 @@
 
 | Priority | Work | Acceptance |
 |---|---|---|
-| P0 | Real model server E2E smoke | Ollama / LM Studio returns answer through UI |
+| Done | Real model server E2E smoke | Real Ollama qwen3:4b returned answer in browser |
 | P0 | Browser E2E tests | Bootstrap, login, roles, providers, agents, chat, logout covered |
 | P0 | Harden deployment | Secure proxy, forwarded header validation, secret backup and restore |
 | P0 | PostgreSQL migrations | Alembic migrations, lock-safe concurrent bootstrap, production test |
