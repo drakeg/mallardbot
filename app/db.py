@@ -77,6 +77,12 @@ class Agent(Base):
     temperature: Mapped[float] = mapped_column(Float(), default=0.7)
     enabled: Mapped[bool] = mapped_column(Boolean(), default=True)
 
+class AgentMemory(Base):
+    __tablename__ = "agent_memories"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agents.id", ondelete="CASCADE"), primary_key=True)
+    content: Mapped[str] = mapped_column(Text())
+
 class Chat(Base):
     __tablename__ = "chats"
     id: Mapped[int] = mapped_column(primary_key=True)

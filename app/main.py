@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select, func, delete, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from .db import SessionLocal, LOCK_BOOTSTRAP, exclusive, migrate, User, LoginSession, Provider, Agent, Chat, Message, Setting, Audit, AgentTool, Run, ToolCall, Schedule, ScheduleJob, AgentHandoff, Connector, Notification, NotifyPref, now
+from .db import SessionLocal, LOCK_BOOTSTRAP, exclusive, migrate, User, LoginSession, Provider, Agent, AgentMemory, Chat, Message, Setting, Audit, AgentTool, Run, ToolCall, Schedule, ScheduleJob, AgentHandoff, Connector, Notification, NotifyPref, now
 from . import connectors, runner, scheduler, tools
 from .proxy import EdgeConfig, EdgeMiddleware
 from .security import decrypt, encrypt, hash_password, valid_password, new_session, token_hash
@@ -71,6 +71,9 @@ class FilePayload(BaseModel):
 
 class MessagePayload(BaseModel):
     content: str = Field(min_length=1, max_length=20000)
+
+class MemoryPayload(BaseModel):
+    content: str = Field(max_length=8000)
 
 class ChatPayload(BaseModel):
     agent_id: int
@@ -360,6 +363,27 @@ async def models(provider_id: int, auth=Depends(current_auth), db: Session = Dep
 def get_agents(auth=Depends(current_auth), db: Session = Depends(db_session)):
     granted, targets = grants(db), handoff_ids(db)
     return [agent_json(a, granted[a.id], targets[a.id]) for a in db.scalars(select(Agent).order_by(Agent.id)).all()]
+
+@app.get("/api/agents/{agent_id}/memory")
+def get_memory(agent_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    if not db.get(Agent, agent_id): fail(404, "Agent not found")
+    row = db.get(AgentMemory, (auth[0].id, agent_id))
+    return {"content": row.content if row else ""}
+
+@app.put("/api/agents/{agent_id}/memory")
+def save_memory(agent_id: int, payload: MemoryPayload, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    exclusive(db, LOCK_BOOTSTRAP)
+    if not db.get(Agent, agent_id): fail(404, "Agent not found")
+    key = (auth[0].id, agent_id)
+    row = db.get(AgentMemory, key)
+    content = payload.content.strip()
+    if content:
+        if row: row.content = content
+        else: db.add(AgentMemory(user_id=key[0], agent_id=key[1], content=content))
+    elif row: db.delete(row)
+    audit(db, key[0], "memory.updated" if content else "memory.cleared", f"agent={agent_id}")
+    db.commit()
+    return {"content": content}
 
 @app.get("/api/tools")
 def get_tools(auth=Depends(current_auth)):

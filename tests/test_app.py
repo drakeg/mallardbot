@@ -121,3 +121,28 @@ def test_06_model_discovery_diagnostics(monkeypatch):
     assert "timed out" in client.get(url).json()["detail"]
     fake.result = httpx.Response(200, json={"data": [{"id": "b"}, {"id": "a"}, {"id": "a"}, {"id": " "}, None]}, request=httpx.Request("GET", "http://localhost"))
     assert client.get(url).json() == {"models": ["a", "b"]}
+
+
+def test_07_private_agent_memory():
+    from fake_model import serve
+    agent = client.get("/api/agents").json()[0]
+    url = f"/api/agents/{agent['id']}/memory"
+    assert client.get(url).json() == {"content": ""}
+    assert post(client, url, {"content": "Prefer metric units"}, method="PUT").status_code == 200
+    assert client.get(url).json()["content"] == "Prefer metric units"
+    member = {"username": "memory-member", "password": "member-password-1234"}
+    assert post(client, "/api/users", {**member, "role": "member"}).status_code == 201
+    with TestClient(app) as other:
+        sign_in(other, member)
+        assert other.get(url).json() == {"content": ""}
+        assert post(other, url, {"content": "Other preference"}, method="PUT").status_code == 200
+    model = serve()
+    provider = client.get("/api/providers").json()[1]
+    assert post(client, f"/api/providers/{provider['id']}", {"name": provider["name"], "base_url": model.url}, method="PUT").status_code == 200
+    chat = post(client, "/api/chats", {"agent_id": agent["id"]}).json()["id"]
+    assert post(client, f"/api/chats/{chat}/messages", {"content": "Hello"}).status_code == 200
+    system = model.seen[0]["body"]["messages"][0]["content"]
+    assert "Prefer metric units" in system and "Other preference" not in system
+    assert post(client, url, {"content": ""}, method="PUT").status_code == 200
+    assert client.get(url).json() == {"content": ""}
+    model.shutdown()

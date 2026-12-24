@@ -43,3 +43,7 @@ Acceptance: SMB can install, create users, connect private models, and complete 
 - [x] Distinguish authentication, timeout, unsupported listing and malformed response errors.
 - [x] Deduplicate model IDs and identify the tested provider in the UI.
 - [ ] Validate live tool calling and browser deployment.
+
+### Private agent memory increment
+- [x] Per-user, per-agent persistent memory with edit and clear controls.
+- [x] Include saved context in model requests; no automatic memory capture.

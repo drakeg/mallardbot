@@ -2,7 +2,7 @@
 const $ = (sel, root=document) => root.querySelector(sel);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
 let state = {claimed:true, user:null, agents:[], chats:[], branding:{site_name:"MallardBot",accent_color:"#5bd5bd"}};
-let tools=[], files=[], live=new Map(), pollTimer;
+let memoryEdit=null, tools=[], files=[], live=new Map(), pollTimer;
 let providers=[], users=[], audits=[], screen="home", chatId=null, chatData=null, editId=null, editingProvider=null, schedules=[], connectors=[], editingConnector=null, inbox={unread:0,items:[]}, inboxTimer, editingSchedule=null, scheduleTimer, discovered=[], discoveredProvider=null, toastTimer;
 const admin = () => state.user && ["owner","admin"].includes(state.user.role);
 const brand = () => esc(state.branding.site_name);
@@ -80,11 +80,17 @@ function emptyBlock(title,desc,dest,label){
  return '<div class="empty"><div class="big">✦</div><h2>'+esc(title)+'</h2><p class="lede">'+esc(desc)+'</p><button class="button primary" data-screen="'+dest+'">'+esc(label)+'</button></div>';
 }
 function agentsScreen(){
+ if(memoryEdit!==null)return memoryEditor();
  if(editId!==null)return agentEditor();
  return '<main class="content"><div class="space"><div><p class="eyebrow">Agent studio</p><h1>Agents, with purpose.</h1><p class="lede">Each assistant gets its own identity, instructions, and model. Agents can be reconfigured without losing past conversations.</p></div>'+
  (admin()?button("＋ Create agent","create-agent","primary"):"")+'</div>'+
  (state.agents.length?'<div class="cols">'+state.agents.map(a=>'<div class="tile"><div class="tile-top"><div class="avatar">'+esc(a.name[0].toUpperCase())+'</div><span class="pill">'+(a.enabled?"Active":"Paused")+'</span></div><h3>'+esc(a.name)+'</h3><p>'+esc(a.description||"No description")+'</p><div class="metadata">'+esc(a.model)+'</div>'+
- '<div class="actions">'+(a.enabled?button("Chat","start-agent","primary small",'data-id="'+a.id+'"'):"")+(admin()?button("Edit","edit-agent","small",'data-id="'+a.id+'"'):"")+'</div></div>').join("")+'</div>':emptyBlock("Build your first agent","Connect your model endpoint first, then assign a model and custom instructions.",admin()?"models":"home","Open model settings"))+'</main>';
+ '<div class="actions">'+(a.enabled?button("Chat","start-agent","primary small",'data-id="'+a.id+'"'):"")+button("Memory","edit-memory","small",'data-id="'+a.id+'"')+(admin()?button("Edit","edit-agent","small",'data-id="'+a.id+'"'):"")+'</div></div>').join("")+'</div>':emptyBlock("Build your first agent","Connect your model endpoint first, then assign a model and custom instructions.",admin()?"models":"home","Open model settings"))+'</main>';
+}
+function memoryEditor(){
+ const a=state.agents.find(x=>x.id===memoryEdit.id);
+ return '<main class="content form-width"><div class="space"><h1>Memory — '+esc(a?.name)+'</h1>'+button("Cancel","cancel-memory","small")+'</div>'+
+ '<form id="memory-form" class="panel"><div class="field"><label for="memory-content">Your private agent memory</label><textarea id="memory-content" name="content" maxlength="8000" rows="10">'+esc(memoryEdit.content)+'</textarea><p class="hint">Included in future requests to this agent’s configured model. Do not store secrets. Clear the text and save to delete it.</p></div><button class="button primary" type="submit">Save memory</button></form></main>';
 }
 function agentEditor(){
  const a=state.agents.find(x=>x.id===editId)||{name:"",description:"",instructions:"You are a helpful, accurate assistant. Use only the information available to you; admit uncertainty.",provider_id:providers[0]?.id,model:"",temperature:0.7,enabled:true,tools:[],handoffs:[]};
@@ -317,7 +323,7 @@ async function startAgent(id){
 }
 document.addEventListener("click",async event=>{
  const screenEl=event.target.closest("[data-screen]");
- if(screenEl){screen=screenEl.dataset.screen;editId=null;editingProvider=null;editingSchedule=null;editingConnector=null;if(screen==="notifications"){try{inbox=await api("/api/notifications")}catch(e){toast(e.message,true)}}if(screen==="schedules"){render();loadSchedules().catch(e=>toast(e.message,true));return;}if(screen==="chat"){chatData=null;chatId=null;}if(screen==="files"){try{files=await api("/api/files")}catch(e){toast(e.message,true)}}if(screen==="settings"&&admin()){try{audits=await api("/api/audit")}catch(e){toast(e.message,true)}}render();return;}
+ if(screenEl){screen=screenEl.dataset.screen;memoryEdit=null;editId=null;editingProvider=null;editingSchedule=null;editingConnector=null;if(screen==="notifications"){try{inbox=await api("/api/notifications")}catch(e){toast(e.message,true)}}if(screen==="schedules"){render();loadSchedules().catch(e=>toast(e.message,true));return;}if(screen==="chat"){chatData=null;chatId=null;}if(screen==="files"){try{files=await api("/api/files")}catch(e){toast(e.message,true)}}if(screen==="settings"&&admin()){try{audits=await api("/api/audit")}catch(e){toast(e.message,true)}}render();return;}
  const chatEl=event.target.closest("[data-chat]");
  if(chatEl){try{await enterChat(Number(chatEl.dataset.chat))}catch(e){toast(e.message,true)}return;}
  const btn=event.target.closest("[data-action]");
@@ -325,7 +331,7 @@ document.addEventListener("click",async event=>{
  const action=btn.dataset.action,id=Number(btn.dataset.id);
  try{
    switch(action){
-   case "logout":await api("/api/logout",{method:"POST"});chatData=null;screen="home";await refresh();break;
+   case "logout":memoryEdit=null;await api("/api/logout",{method:"POST"});chatData=null;screen="home";await refresh();break;
    case "new-chat":screen="chat";chatData=null;chatId=null;render();break;
    case "cancel-run":btn.disabled=true;await api("/api/chats/"+chatId+"/cancel",{method:"POST"});if(!live.has(chatId))await reloadChat(chatId);break;
    case "retry":await streamRun(chatId,"retry");break;
@@ -336,6 +342,8 @@ document.addEventListener("click",async event=>{
    case "start-agent":await startAgent(id);break;
    case "open-chat":await enterChat(id);break;
    case "create-agent":editId=0;discovered=[];render();break;
+   case "edit-memory":{const data=await api("/api/agents/"+id+"/memory");memoryEdit={id,content:data.content};render();break;}
+   case "cancel-memory":memoryEdit=null;render();break;
    case "edit-agent":editId=id;discovered=[];render();break;
    case "add-provider":editingProvider=0;render();break;
    case "edit-provider":editingProvider=id;render();break;
@@ -368,6 +376,8 @@ document.addEventListener("submit",async event=>{
  try{
   if(form.id==="auth-form"){
    await api(state.claimed?"/api/login":"/api/bootstrap",{method:"POST",body:JSON.stringify(body)});screen="home";await refresh();await openLink();
+  }else if(form.id==="memory-form"){
+   await api("/api/agents/"+memoryEdit.id+"/memory",{method:"PUT",body:JSON.stringify(body)});memoryEdit=null;render();toast("Memory saved");
   }else if(form.id==="agent-form"){
    const payload={...body,provider_id:Number(body.provider_id),temperature:Number(body.temperature),tools:[...form.querySelectorAll("[data-tool]:checked")].map(x=>x.dataset.tool),handoffs:[...form.querySelectorAll("[data-handoff]:checked")].map(x=>Number(x.dataset.handoff)),enabled:form.elements.enabled.checked};
    await api(editId?"/api/agents/"+editId:"/api/agents",{method:editId?"PUT":"POST",body:JSON.stringify(payload)});
