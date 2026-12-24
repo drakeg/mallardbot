@@ -1,71 +1,141 @@
-"""End-to-end browser smoke test against isolated DB and real local Ollama."""
+"""End-to-end browser test on an isolated database.
+
+Default: scripted model server (used in CI).
+Real model: MALLARDBOT_E2E_URL=http://127.0.0.1:11434/v1 MALLARDBOT_E2E_MODEL=qwen3:4b python scripts/browser_smoke.py
+Set MALLARDBOT_E2E_SHOTS=<directory> to save screenshots.
+"""
 import os, secrets, subprocess, sys, tempfile, time, urllib.request
 from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
-ROOT=Path(__file__).resolve().parents[1]
-PORT=18098
-URL=f"http://127.0.0.1:{PORT}"
-CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-def main():
- with tempfile.TemporaryDirectory(prefix="mallardbot-browser-") as data:
-  proc=subprocess.Popen([sys.executable,"-m","uvicorn","app.main:app","--host","127.0.0.1","--port",str(PORT)],cwd=ROOT,env={**os.environ,"MALLARDBOT_DATA_DIR":data},stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
-  try:
-   for _ in range(100):
-    try: urllib.request.urlopen(URL+"/healthz",timeout=1);break
-    except Exception: time.sleep(.1)
-   else: raise RuntimeError("App failed to start")
-   with sync_playwright() as p:
-    b=p.chromium.launch(headless=True,executable_path=CHROME)
-    page=b.new_page(viewport={"width":1366,"height":900})
-    errors=[]
-    page.on("pageerror",lambda e:errors.append(str(e)))
-    page.goto(URL,wait_until="domcontentloaded")
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+from fake_model import serve
+PORT = 18098
+URL = f"http://127.0.0.1:{PORT}"
+REAL = os.getenv("MALLARDBOT_E2E_URL")
+SHOTS = os.getenv("MALLARDBOT_E2E_SHOTS")
+
+def ok(text): print("PASS", text, flush=True)
+
+def scenario(page, base_url, model):
+    def nav(name): page.locator(f'.rail button[data-screen="{name}"]').click()
+    def shot(name):
+        if SHOTS: page.screenshot(path=f"{SHOTS}/{name}.png")
+    def send(text):
+        page.locator("#message-form textarea").fill(text)
+        page.locator("#message-form button[type=submit]").click()
+    last = page.locator(".message.assistant .body").last
+    page.goto(URL, wait_until="domcontentloaded")
     expect(page.get_by_text("Make it yours.")).to_be_visible()
-    page.locator("#username").fill("browserowner")
-    page.locator("#password").fill(secrets.token_urlsafe(24))
+    password = secrets.token_urlsafe(24)
+    page.locator("#username").fill("browserowner"); page.locator("#password").fill(password)
     page.locator("#auth-form button").click()
     expect(page.get_by_text("Good to have you here.")).to_be_visible(timeout=12000)
-    print("PASS first owner account and workspace",flush=True)
-    page.locator('.rail button[data-screen="models"]').click()
+    ok("first owner account and workspace")
+    nav("models"); page.locator('button[data-action="edit-provider"]').click()
+    page.locator('#provider-form [name="base_url"]').fill(base_url)
+    page.locator('#provider-form button[type="submit"]').click()
     page.locator('button[data-action="test-provider"]').click()
     expect(page.get_by_text("Discovered models")).to_be_visible(timeout=15000)
-    print("PASS Ollama model discovery",flush=True)
-    page.locator('button[data-screen="agents"]').click()
-    page.locator('button[data-action="create-agent"]').click()
+    ok("provider setup and model discovery")
+    nav("agents"); page.locator('button[data-action="create-agent"]').click()
     page.locator('#agent-form [name="name"]').fill("QA Assistant")
-    page.locator('#agent-form [name="model"]').fill("qwen3:4b")
+    page.locator('#agent-form [name="model"]').fill(model)
+    assert page.locator("[data-tool]:checked").count() == 0
+    if not REAL:
+        for box in page.locator("[data-tool]").all(): box.check()
+    shot("agent-tools")
     page.locator('#agent-form button[type="submit"]').click()
     expect(page.get_by_text("QA Assistant")).to_be_visible(timeout=12000)
-    print("PASS agent creation",flush=True)
+    ok("agent creation, tools off by default")
     page.locator('button[data-action="start-agent"]').first.click()
-    expect(page.locator("#message-form textarea")).to_be_visible(timeout=12000)
-    page.locator("#message-form textarea").fill("Reply with BROWSER_MODEL_OK, no other text.")
-    page.locator("#message-form button[type=submit]").click()
-    expect(page.get_by_text("BROWSER_MODEL_OK",exact=True)).to_be_visible(timeout=120000)
-    print("PASS browser-to-real-local-model chat",flush=True)
-    page.locator('button[data-screen="settings"]').click()
-    page.locator('[name="site_name"]').fill("Independent Workspace")
+    if REAL:
+        send("Reply with BROWSER_MODEL_OK, no other text.")
+        expect(last).to_contain_text("BROWSER_MODEL_OK", timeout=180000)
+        ok("chat with real model")
+    else:
+        send("Hello")
+        expect(last).to_have_text("Confirmed local model response")
+        page.locator('button[data-action="retry"]').click()
+        expect(page.locator(".message.assistant")).to_have_count(1)
+        expect(last).to_have_text("Confirmed local model response")
+        ok("streamed chat and regenerate")
+        send("SLOW"); expect(page.locator("#live-body")).to_contain_text("tick3")
+        nav("home"); page.locator(".chat-link").first.click()
+        expect(page.locator("#live-body")).to_contain_text("tick6")
+        page.locator('button[data-action="cancel-run"]').click()
+        expect(page.get_by_text("Stopped.")).to_be_visible()
+        expect(last).to_contain_text("tick0")
+        ok("live stream survives navigation, stop keeps partial answer")
+        page.locator("#message-form textarea").fill("FAIL"); page.keyboard.press("Enter")
+        expect(page.locator(".run-note")).to_contain_text("HTTP 500")
+        expect(page.locator('button[data-action="retry"]')).to_have_text("↻ Retry")
+        ok("model error and retry option")
+        send('TOOL write_file {"path":"notes.txt","content":"<b>duck</b>"}\nTOOL fetch_url {"url":"http://127.0.0.1/"}')
+        expect(page.locator(".tool-card.pending")).to_have_count(2)
+        expect(page.locator("#message-form textarea")).to_be_disabled()
+        shot("approval")
+        page.reload(); page.locator(".chat-link").first.click()
+        page.locator('button[data-action="approve-call"]').first.click()
+        expect(page.locator(".tool-card.pending")).to_have_count(1)
+        page.locator('button[data-action="deny-call"]').click()
+        expect(last).to_contain_text("Saved notes.txt")
+        expect(last).to_contain_text("denied")
+        ok("approval survives reload; approve and deny")
+        nav("files"); expect(page.locator(".listrow strong", has_text="notes.txt")).to_be_visible()
+        with page.expect_download() as d: page.get_by_role("link", name="Download").click()
+        assert Path(d.value.path()).read_text() == "<b>duck</b>"
+        page.locator("#file-upload").set_input_files({"name": "upload.csv", "mimeType": "text/csv", "buffer": b"a,b"})
+        expect(page.get_by_text("upload.csv")).to_be_visible()
+        page.once("dialog", lambda x: x.accept())
+        page.locator('button[data-path="upload.csv"]').click()
+        expect(page.get_by_text("upload.csv")).to_have_count(0)
+        ok("file list, download, upload, delete")
+    nav("settings"); page.locator('[name="site_name"]').fill("Independent Workspace")
     page.locator('#settings-form button[type="submit"]').click()
     expect(page.locator(".brand").first).to_contain_text("Independent Workspace")
-    print("PASS persisted branding",flush=True)
-    page.locator('button[data-screen="users"]').click()
-    page.locator('#user-form [name="username"]').fill("tester")
+    ok("persisted branding")
+    nav("users"); page.locator('#user-form [name="username"]').fill("tester")
     page.locator('#user-form [name="password"]').fill("testing-safe-password-456")
     page.locator('#user-form button[type="submit"]').click()
-    expect(page.get_by_text("tester",exact=True)).to_be_visible(timeout=12000)
-    print("PASS team account creation",flush=True)
-    page.set_viewport_size({"width":390,"height":844})
-    page.locator('button[data-screen="home"]').click()
-    expect(page.get_by_text("Good to have you here.")).to_be_visible()
-    print("PASS mobile width",flush=True)
-    page.set_viewport_size({"width":1366,"height":900})
-    page.locator('button[data-action="logout"]').click()
+    expect(page.get_by_text("tester", exact=True)).to_be_visible(timeout=12000)
+    ok("team account creation")
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.locator("#chat-picker").select_option(index=1)
+    expect(page.locator(".chat-thread")).to_be_visible()
+    shot("mobile-chat")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "page scrolls sideways on mobile"
+    page.locator('.topbar button[data-action="logout"]').click()
     expect(page.get_by_text("Welcome back.")).to_be_visible()
-    assert not errors,errors
-    print("PASS logout; no uncaught JS errors. BROWSER_SMOKE_SUCCESS",flush=True)
-    b.close()
-  finally:
-   proc.terminate()
-   try:proc.wait(timeout=4)
-   except subprocess.TimeoutExpired:proc.kill()
-if __name__=="__main__":main()
+    ok("mobile conversation picker and sign out")
+    page.locator("#username").fill("tester"); page.locator("#password").fill("testing-safe-password-456")
+    page.locator("#auth-form button").click()
+    nav("settings"); expect(page.locator("#password-form")).to_be_visible()
+    expect(page.locator("#settings-form")).to_have_count(0)
+    expect(page.locator('.rail button[data-screen="users"]')).to_have_count(0)
+    ok("member sees only their own settings")
+
+def main():
+    base_url, model = (REAL, os.getenv("MALLARDBOT_E2E_MODEL", "qwen3:4b")) if REAL else (serve().url, "fake-model")
+    with tempfile.TemporaryDirectory(prefix="mallardbot-browser-") as data:
+        proc = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(PORT), "--log-level", "warning"],
+            cwd=ROOT, env={**os.environ, "MALLARDBOT_DATA_DIR": data})
+        try:
+            for _ in range(100):
+                try: urllib.request.urlopen(URL + "/healthz", timeout=1); break
+                except Exception: time.sleep(.1)
+            else: raise RuntimeError("App failed to start")
+            with sync_playwright() as p:
+                browser = p.chromium.launch(channel=os.getenv("MALLARDBOT_E2E_CHANNEL") or None, executable_path=os.getenv("MALLARDBOT_E2E_CHROME") or None)
+                page = browser.new_page(viewport={"width": 1366, "height": 900})
+                errors = []
+                page.on("pageerror", lambda e: errors.append(str(e)))
+                scenario(page, base_url, model)
+                assert not errors, errors
+                ok("no uncaught JS errors. BROWSER_SMOKE_SUCCESS")
+                browser.close()
+        finally:
+            proc.terminate()
+            try: proc.wait(timeout=8)
+            except subprocess.TimeoutExpired: proc.kill()
+if __name__ == "__main__": main()

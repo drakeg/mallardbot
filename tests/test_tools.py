@@ -1,0 +1,62 @@
+"""Workspace containment and SSRF rules."""
+import asyncio, os, tempfile, threading
+os.environ.setdefault("MALLARDBOT_DATA_DIR", tempfile.mkdtemp(prefix="mallardbot-test-"))
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import pytest
+from app import tools
+from app.tools import ToolError
+
+@pytest.mark.parametrize("path", ["../x", "/etc/passwd", "a/../../x", ".hidden", "a//b", "a\\b", "a\x00b", "a\n", "", "a/b/c/d/e/f/g"])
+def test_bad_paths(path):
+    with pytest.raises(ToolError): tools.write_file(900, path, "x")
+
+def test_symlink_and_quota(monkeypatch):
+    root = tools.workspace(901)
+    (root / "out").symlink_to("/etc")
+    (root / "link").symlink_to("/etc/passwd")
+    for path in ("out/passwd", "link"):
+        with pytest.raises(ToolError): tools.read_file(901, path)
+    assert tools.list_files(901) == []
+    tools.write_file(901, "d/one", "1")
+    with pytest.raises(ToolError): tools.write_file(901, "d/one/two", "1")
+    monkeypatch.setattr(tools, "MAX_WORKSPACE_FILES", 1)
+    with pytest.raises(ToolError): tools.write_file(901, "two", "2")
+    tools.write_file(901, "d/one", "replaced")
+    tools.delete_file(901, "d/one")
+    assert not (root / "d").exists()
+
+@pytest.mark.parametrize("ip", ["127.0.0.1", "10.0.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1",
+    "::1", "fe80::1", "fc00::1", "::ffff:127.0.0.1", "64:ff9b::7f00:1", "2002:7f00:1::", "2001:0:1::"])
+def test_private_addresses(ip): assert not tools.is_public(ip)
+
+def test_public_addresses(): assert tools.is_public("1.1.1.1") and tools.is_public("2606:4700:4700::1111")
+
+@pytest.mark.parametrize("url", ["file:///etc/passwd", "http://user:pw@example.com/", "http://example.com:22/", "http://2130706433/", "http://[::1]/", "nonsense"])
+def test_bad_urls(url):
+    with pytest.raises(ToolError): asyncio.run(tools.fetch_url(url))
+
+def test_mixed_dns_answers_are_blocked(monkeypatch):
+    async def mixed(host, port): return ["1.1.1.1", "10.0.0.5"]
+    monkeypatch.setattr(tools, "resolve", mixed)
+    with pytest.raises(ToolError, match="public internet"): asyncio.run(tools.fetch_url("http://example.com/"))
+
+def test_fetch_pins_address_and_limits_redirects(monkeypatch):
+    hosts = []
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            hosts.append(self.headers["Host"])
+            target = {"/same": "/page", "/other": "http://elsewhere.test/"}.get(self.path)
+            self.send_response(302 if target else 200)
+            if target: self.send_header("Location", target)
+            self.send_header("Content-Type", "image/png" if self.path == "/img" else "text/html"); self.end_headers()
+            if not target: self.wfile.write(b"<p>Hello <b>duck</b></p><script>bad()</script>")
+    server = HTTPServer(("127.0.0.1", 0), H); threading.Thread(target=server.serve_forever, daemon=True).start()
+    async def local(host, port): return ["127.0.0.1"]
+    monkeypatch.setattr(tools, "resolve", local); monkeypatch.setattr(tools, "is_public", lambda ip: True)
+    monkeypatch.setattr(tools, "FETCH_PORTS", (80, server.server_port))
+    base = f"http://site.test:{server.server_port}"
+    assert asyncio.run(tools.fetch_url(base + "/same")) == "HTTP 200\nHello duck"
+    assert hosts[-1] == f"site.test:{server.server_port}"
+    with pytest.raises(ToolError, match="different site"): asyncio.run(tools.fetch_url(base + "/other"))
+    with pytest.raises(ToolError, match="content type"): asyncio.run(tools.fetch_url(base + "/img"))

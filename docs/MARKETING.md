@@ -8,6 +8,8 @@
 
 **Differentiation:** local/private model choice, open-source and no bundled AI token markup, team roles, simple deployment, customer branding.
 
+**Demo angle (v0.2.0):** a private model drafts a file, the user sees exactly what it wants to write, and nothing is saved until they approve.
+
 **Pricing hypothesis:** MIT community self-hosted edition free; optional paid onboarding/support around $199 one-time setup and $49/month support per installation. These are only hypotheses; no customers, conversions, pricing validation or revenue are claimed.
 
 **Marketing team deliverables:** landing-page copy, short self-hosted demo, model-provider comparison, onboarding video, two pilot interviews and honest conversion tracking. No unsolicited outreach or marketing spend without authorization.

@@ -9,16 +9,17 @@ Status: functional MVP verified locally, CI correction in PR.
 - [x] Docker Compose, health check, docs, test suite and CI
 - [x] Validate complete local browser owner → model → agent → chat workflow with live Ollama
 - [x] Validate clean Docker image build and healthy local HTTP server
-- [ ] Green GitHub Actions required checks after import-path correction
+- [x] Green GitHub Actions required checks after import-path correction
 - [ ] Test backup/restore and production PostgreSQL concurrency
 
 ## Sprint 1 — Tool-capable agents and usability
 Acceptance: authenticated user can give an agent an explicit limited tool grant; every sensitive action requires approval, is logged and is cancellable.
-- [ ] Incremental HTTP streaming and pause/cancel controls
-- [ ] Typed tool registry with deny-by-default capabilities
-- [ ] Safe workspace files and URL fetch tools with tests
-- [ ] Agent routing, tool output transcript, bounded context and retries
-- [ ] Polished mobile navigation and browser E2E tests
+- [x] Incremental HTTP streaming with stop, retry and regenerate
+- [x] Typed tool registry with deny-by-default capabilities
+- [x] Safe workspace files and URL fetch tools with tests
+- [x] Agent routing, tool output transcript, bounded context and retries
+- [x] Polished mobile navigation and browser E2E tests
+- [ ] Verify tool calling with a real model (scripted server only so far)
 
 ## Sprint 2 — Scheduling, channels and multi-agent collaboration
 Acceptance: time-triggered actions are persisted, can be disabled and resume correctly after restart.

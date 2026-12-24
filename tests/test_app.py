@@ -54,27 +54,20 @@ def test_02_model_and_agent_crud_and_security():
     assert post(client, f"/api/agents/{agent_id}", method="DELETE").status_code == 409
     assert post(client, f"/api/providers/{p['id']}", method="DELETE").status_code == 409
 
-def test_03_chat_and_real_provider_contract(monkeypatch):
-    from app import main
-    captured=[]
-    class FakeResponse:
-        status_code=200
-        def json(self):return {"choices":[{"message":{"content":"Confirmed local model response"}}]}
-    class FakeClient:
-        def __init__(self, **kwargs):pass
-        async def __aenter__(self):return self
-        async def __aexit__(self,*args):return False
-        async def post(self,url,**kwargs):
-            captured.append((url,kwargs));return FakeResponse()
-    monkeypatch.setattr(main.httpx, "AsyncClient", FakeClient)
-    chats=client.get("/api/chats").json()
-    chat_id=chats[0]["id"]
+def test_03_chat_and_real_provider_contract():
+    from fake_model import serve
+    model=serve()
+    p=client.get("/api/providers").json()[1]
+    assert post(client, f"/api/providers/{p['id']}", {"name":p["name"],"base_url":model.url}, method="PUT").status_code == 200
+    chat_id=client.get("/api/chats").json()[0]["id"]
     r=post(client, f"/api/chats/{chat_id}/messages", {"content":"Hello from the test"})
     assert r.status_code == 200, r.text
     assert r.json()["content"]=="Confirmed local model response"
-    assert captured[0][0]=="http://localhost:1234/v1/chat/completions"
-    assert captured[0][1]["json"]["model"]=="local-test"
-    assert captured[0][1]["headers"]["Authorization"]=="Bearer supersecret"
+    sent=model.seen[0]
+    assert sent["path"]=="/v1/chat/completions"
+    assert sent["body"]["model"]=="local-test"
+    assert "tools" not in sent["body"]
+    assert sent["auth"]=="Bearer supersecret"
     message=client.get(f"/api/chats/{chat_id}").json()["messages"]
     assert [m["role"] for m in message]==["user","assistant"]
     assert client.get("/api/chats").json()[0]["title"]=="Hello from the test"
