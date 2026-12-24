@@ -10,3 +10,5 @@ Versioning follows Semantic Versioning. MVP target is **0.1.0** after browser wo
 - Unreleased: actionable model discovery errors, deduplicated model IDs and provider-specific discovery results.
 
 - Unreleased: private editable agent memory and migration 0005.
+
+- Unreleased: seven selectable duck companions, flock dashboard branding, chat avatars and migration 0006.

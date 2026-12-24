@@ -68,6 +68,7 @@ class Provider(Base):
 
 class Agent(Base):
     __tablename__ = "agents"
+    avatar: Mapped[str] = mapped_column(String(20), default="mallard", server_default="mallard")
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(80))
     description: Mapped[str] = mapped_column(Text(), default="")

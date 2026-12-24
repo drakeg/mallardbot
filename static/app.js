@@ -6,6 +6,8 @@ let memoryEdit=null, tools=[], files=[], live=new Map(), pollTimer;
 let providers=[], users=[], audits=[], screen="home", chatId=null, chatData=null, editId=null, editingProvider=null, schedules=[], connectors=[], editingConnector=null, inbox={unread:0,items:[]}, inboxTimer, editingSchedule=null, scheduleTimer, discovered=[], discoveredProvider=null, toastTimer;
 const admin = () => state.user && ["owner","admin"].includes(state.user.role);
 const brand = () => esc(state.branding.site_name);
+const duckKinds={mallard:"Classic mallard",developer:"Developer",scout:"Scout",planner:"Planner",creative:"Creative",guard:"Guard",helper:"Duckling"};
+function duck(a,mode=""){const kind=Object.hasOwn(duckKinds,a?.avatar)?a.avatar:"mallard";return '<img class="duck '+mode+'" src="/static/ducks/'+kind+'.svg" alt="" aria-hidden="true">';}
 function toast(message,error=false) {
   const el=$("#toast"); el.textContent=message;el.className="show"+(error?" error":"");
   clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.className="",5000);
@@ -40,20 +42,20 @@ function render() {
 }
 function authScreen() {
   let setup=!state.claimed;
-  return '<div class="auth-page"><div class="auth-layout"><div class="brand"><div class="brandmark">M</div>'+brand()+'</div><div class="auth-card">'+
+  return '<div class="auth-page"><div class="auth-layout"><div class="brand"><div class="brandmark">'+duck(null)+'</div>'+brand()+'</div><div class="auth-card">'+
     '<p class="eyebrow">'+(setup?"First run · Owner setup":"Private AI workspace")+'</p><h1>'+(setup?"Make it yours.":"Welcome back.")+'</h1>'+
     '<p class="lede">'+(setup?"Create the first owner account to claim this installation. No setup tokens or preset credentials.":"Sign in to access your agents, models, and conversations.")+'</p>'+
     '<form id="auth-form"><div class="field"><label for="username">Username</label><input id="username" name="username" autocomplete="username" required minlength="3" maxlength="80"></div>'+
     '<div class="field"><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="'+(setup?"new-password":"current-password")+'" required minlength="12"></div>'+
     '<button class="button primary" type="submit">'+(setup?"Create owner account":"Sign in")+'</button></form>'+
     '<p class="hint">'+(setup?"For security, claim this installation on a trusted local or private network.":"Your AI providers run under your own accounts or on your own hardware.")+'</p></div>'+
-    '<p class="auth-caption">Your agents. Your models. Your control.</p></div></div>';
+    '<p class="auth-caption">Your AI. Your models. Your flock.</p></div></div>';
 }
 function sidebar() {
   const navs=[["home","⌂","Workspace"],["chat","◫","Chat"],["agents","✣","Agents"],["models","◈","Models"],["schedules","◷","Schedules"],["files","▤","Files"]];
   if(admin())navs.push(["users","♧","Team"]);
   navs.push(["settings","⚙","Settings"]);
-  return '<div class="brand"><div class="brandmark">M</div>'+brand()+'</div><nav>'+
+  return '<div class="brand"><div class="brandmark">'+duck(null)+'</div>'+brand()+'</div><nav>'+
    navs.map(([id,s,label])=>'<button class="navbtn '+(screen===id?"active":"")+'" data-screen="'+id+'">'+icon(s)+label+(id==="schedules"&&waitingCount()?' <span class="pill" aria-label="'+waitingCount()+' need approval">'+waitingCount()+'</span>':"")+'</button>').join("")+
    '</nav><small>Conversations</small><div class="chats">'+state.chats.map(c=>'<button class="chat-link '+(screen==="chat"&&chatId===c.id?"active":"")+'" data-chat="'+c.id+'">'+esc(c.title)+'</button>').join("")+'</div>'+
    '<div class="rail-bottom"><div class="identity"><strong>'+esc(state.user.username)+'</strong><div>'+esc(state.user.role)+' account</div></div>'+
@@ -68,10 +70,10 @@ function topbar(){
 }
 function homeScreen(){
   return '<main class="content"><p class="eyebrow">Personal AI control center</p>'+
-  '<div class="space"><div><h1>Good to have you here.</h1><p class="lede">One workspace for independent AI agents. Connect your own inference server, choose any compatible model, and take control of your workflow.</p></div>'+
-  button("＋ New conversation","new-chat","primary")+'</div>'+
-  '<p class="eyebrow section">Your agents</p>'+
-  (state.agents.length?'<div class="cols">'+state.agents.filter(a=>a.enabled).map(a=>'<div class="tile"><div class="tile-top"><div class="avatar">'+esc(a.name[0].toUpperCase())+'</div><span class="pill">'+esc(a.model)+'</span></div><h3>'+esc(a.name)+'</h3><p>'+esc(a.description||"A focused, configurable AI assistant.")+'</p>'+
+  '<div class="space flock-hero"><div><h1>Welcome to '+brand()+'</h1><p class="lede">One workspace for independent AI agents. Connect your own inference server, choose any compatible model, and take control of your workflow.</p></div>'+
+  '<div class="hero-companion">'+duck(null,"idle")+button("＋ New conversation","new-chat","primary")+'</div></div>'+
+  '<p class="eyebrow section">Your flock</p>'+
+  (state.agents.length?'<div class="cols">'+state.agents.filter(a=>a.enabled).map(a=>'<div class="tile flock-tile"><div class="tile-top">'+duck(a,"idle")+'<span class="pill">'+esc(a.model)+'</span></div><h3>'+esc(a.name)+'</h3><p>'+esc(a.description||"A focused, configurable AI assistant.")+'</p>'+
     '<div class="actions">'+button("Start chatting ↗","start-agent","primary small",'data-id="'+a.id+'"')+'</div></div>').join("")+'</div>':emptyBlock("No agents yet","Connect a model server, then build your first assistant.",admin()?"models":"chat","Configure models"))+
   '<div class="section"><div class="space"><h2>Recent conversations</h2><span class="muted">'+state.chats.length+' total</span></div>'+
   (state.chats.length?'<div class="panel">'+state.chats.slice(0,6).map(c=>'<div class="listrow"><div><strong>'+esc(c.title)+'</strong><p>'+esc((state.agents.find(a=>a.id===c.agent_id)||{}).name||"Agent")+'</p></div>'+button("Open","open-chat","small",'data-id="'+c.id+'"')+'</div>').join("")+'</div>':'<p class="muted">Your conversations will appear here.</p>')+'</div></main>';
@@ -84,7 +86,7 @@ function agentsScreen(){
  if(editId!==null)return agentEditor();
  return '<main class="content"><div class="space"><div><p class="eyebrow">Agent studio</p><h1>Agents, with purpose.</h1><p class="lede">Each assistant gets its own identity, instructions, and model. Agents can be reconfigured without losing past conversations.</p></div>'+
  (admin()?button("＋ Create agent","create-agent","primary"):"")+'</div>'+
- (state.agents.length?'<div class="cols">'+state.agents.map(a=>'<div class="tile"><div class="tile-top"><div class="avatar">'+esc(a.name[0].toUpperCase())+'</div><span class="pill">'+(a.enabled?"Active":"Paused")+'</span></div><h3>'+esc(a.name)+'</h3><p>'+esc(a.description||"No description")+'</p><div class="metadata">'+esc(a.model)+'</div>'+
+ (state.agents.length?'<div class="cols">'+state.agents.map(a=>'<div class="tile flock-tile"><div class="tile-top">'+duck(a)+'<span class="pill">'+(a.enabled?"Active":"Paused")+'</span></div><h3>'+esc(a.name)+'</h3><p>'+esc(a.description||"No description")+'</p><div class="metadata">'+esc(a.model)+'</div>'+
  '<div class="actions">'+(a.enabled?button("Chat","start-agent","primary small",'data-id="'+a.id+'"'):"")+button("Memory","edit-memory","small",'data-id="'+a.id+'"')+(admin()?button("Edit","edit-agent","small",'data-id="'+a.id+'"'):"")+'</div></div>').join("")+'</div>':emptyBlock("Build your first agent","Connect your model endpoint first, then assign a model and custom instructions.",admin()?"models":"home","Open model settings"))+'</main>';
 }
 function memoryEditor(){
@@ -97,6 +99,7 @@ function agentEditor(){
  const others=state.agents.filter(x=>x.id!==a.id);
  return '<main class="content form-width"><div class="space"><div><p class="eyebrow">Agent studio</p><h1>'+(a.id?"Edit agent":"Create an agent")+'</h1></div>'+button("Cancel","cancel-edit","small")+'</div>'+
  '<form id="agent-form" class="panel"><div class="field"><label>Name</label><input name="name" required minlength="2" maxlength="80" value="'+esc(a.name)+'" placeholder="Research assistant"></div>'+
+ '<fieldset class="field tools"><legend>Choose your duck</legend><div class="duck-options">'+Object.entries(duckKinds).map(([key,label])=>'<label class="duck-choice"><input type="radio" name="avatar" value="'+key+'" '+((a.avatar||"mallard")===key?"checked":"")+'>'+duck({avatar:key})+'<span>'+label+'</span></label>').join("")+'</div></fieldset>'+
  '<div class="field"><label>Description</label><input name="description" maxlength="1500" value="'+esc(a.description)+'" placeholder="Helps me compare sources and summarize findings"></div>'+
  '<div class="field"><label>Provider</label><select name="provider_id" id="agent-provider">'+providers.map(p=>'<option value="'+p.id+'" '+(p.id===a.provider_id?"selected":"")+'>'+esc(p.name)+'</option>').join("")+'</select></div>'+
  '<div class="field"><label>Model identifier</label><div class="inline"><input name="model" list="model-options" required value="'+esc(a.model)+'" placeholder="llama3.2"><button type="button" class="button" data-action="discover-agent">Discover</button></div><datalist id="model-options">'+discovered.map(m=>'<option value="'+esc(m)+'"></option>').join("")+'</datalist><p class="hint">Type a model name or discover installed models from this provider.</p></div>'+
@@ -131,17 +134,17 @@ function chatScreen(){
  if(!chatData){
    return '<main class="content">'+(state.agents.filter(a=>a.enabled).length?
     '<p class="eyebrow">Start here</p><h1>Choose your agent.</h1><p class="lede">A new conversation uses the selected agent’s current instructions and model.</p><div class="cols section">'+
-    state.agents.filter(a=>a.enabled).map(a=>'<div class="tile"><div class="avatar">'+esc(a.name[0])+'</div><h3>'+esc(a.name)+'</h3><p>'+esc(a.description)+'</p>'+
+    state.agents.filter(a=>a.enabled).map(a=>'<div class="tile">'+duck(a)+'<h3>'+esc(a.name)+'</h3><p>'+esc(a.description)+'</p>'+
     button("Start conversation","start-agent","primary",'data-id="'+a.id+'"')+'</div>').join("")+'</div>':
     emptyBlock("No active agents","An administrator must configure a provider and create an agent.",admin()?"models":"home","Get started"))+'</main>';
  }
  const a=state.agents.find(x=>x.id===chatData.agent_id), stream=live.get(chatData.id), status=chatData.run?.status;
  const loading=busy(), waiting=!loading&&status==="awaiting_approval";
- return '<div class="chat-layout"><div class="chat-header"><div class="inline"><div class="avatar">'+esc(a?.name[0]||"A")+'</div><div><strong>'+esc(a?.name||"Agent")+'</strong><div class="hint">'+esc(a?.model||"")+'</div></div></div>'+
+ return '<div class="chat-layout"><div class="chat-header"><div class="inline">'+duck(a)+'<div><strong>'+esc(a?.name||"Agent")+'</strong><div class="hint">'+esc(a?.model||"")+'</div></div></div>'+
  '<div class="actions">'+button("＋ New","new-chat","small") +button("Delete","delete-chat","small danger",'data-id="'+chatData.id+'"')+'</div></div>'+
- '<div class="chat-thread" aria-live="polite">'+(chatData.messages.length?chatData.messages.map(m=>'<article class="message '+esc(m.role)+'"><div class="avatar">'+(m.role==="user"?"U":esc((m.agent_name||a?.name||"A")[0]))+'</div><div><div class="who">'+(m.role==="user"?"You":esc(m.agent_name||a?.name||"Agent"))+'</div><div class="body">'+esc(m.content)+'</div>'+(m.tool_calls||[]).map(toolCard).join("")+'</div></article>').join(""):
- '<div class="chat-empty"><div class="avatar">✦</div><h1>What can I help you with?</h1><p class="lede">Powered by '+esc(a?.model||"your configured model")+'. This conversation stays in your workspace.</p></div>')+
- (loading?'<article class="message"><div class="avatar">✦</div><div id="live-body" class="body'+(stream?.text?"":" muted")+'">'+esc(stream?.text||"Thinking…")+'</div></article>':"")+
+ '<div class="chat-thread" aria-live="polite">'+(chatData.messages.length?chatData.messages.map(m=>'<article class="message '+esc(m.role)+'">'+(m.role==="user"?'<div class="avatar">U</div>':duck(state.agents.find(x=>x.name===m.agent_name)||a))+'<div><div class="who">'+(m.role==="user"?"You":esc(m.agent_name||a?.name||"Agent"))+'</div><div class="body">'+esc(m.content)+'</div>'+(m.tool_calls||[]).map(toolCard).join("")+'</div></article>').join(""):
+ '<div class="chat-empty">'+duck(a,"idle")+'<h1>What can I help you with?</h1><p class="lede">Powered by '+esc(a?.model||"your configured model")+'. This conversation stays in your workspace.</p></div>')+
+ (loading?'<article class="message">'+duck(a,"working")+'<div id="live-body" class="body'+(stream?.text?"":" muted")+'">'+esc(stream?.text||"Thinking…")+'</div></article>':"")+
  (!loading&&["error","cancelled","interrupted"].includes(status)?'<p class="run-note" role="status">'+esc(chatData.run.error||(status==="cancelled"?"Stopped.":"The response was interrupted."))+'</p>':"")+
  (!loading&&!waiting&&chatData.messages.length?'<div class="run-actions">'+button(status==="completed"||!status?"↻ Regenerate":"↻ Retry","retry","small flat")+'</div>':"")+'</div>'+
  '<form class="composer" id="message-form"><textarea name="content" required rows="2" maxlength="20000" aria-label="Message" placeholder="'+(waiting?"Approve or deny the request above to continue":"Message "+esc(a?.name||"agent")+"…")+'" '+(loading||waiting?"disabled":"")+'></textarea>'+

@@ -31,7 +31,7 @@ def scenario(page, base_url, model):
     password = secrets.token_urlsafe(24)
     page.locator("#username").fill("browserowner"); page.locator("#password").fill(password)
     page.locator("#auth-form button").click()
-    expect(page.get_by_text("Good to have you here.")).to_be_visible(timeout=12000)
+    expect(page.get_by_text("Welcome to MallardBot")).to_be_visible(timeout=12000)
     ok("first owner account and workspace")
     nav("models"); page.locator('button[data-action="edit-provider"]').click()
     page.locator('#provider-form [name="base_url"]').fill(base_url)
@@ -42,13 +42,15 @@ def scenario(page, base_url, model):
     nav("agents"); page.locator('button[data-action="create-agent"]').click()
     page.locator('#agent-form [name="name"]').fill("QA Assistant")
     page.locator('#agent-form [name="model"]').fill(model)
+    page.locator('input[name="avatar"][value="developer"]').check()
     assert page.locator("[data-tool]:checked").count() == 0
     if not REAL:
         for box in page.locator("[data-tool]").all(): box.check()
     shot("agent-tools")
     page.locator('#agent-form button[type="submit"]').click()
     expect(page.get_by_text("QA Assistant")).to_be_visible(timeout=12000)
-    ok("agent creation, tools off by default")
+    expect(page.locator('.flock-tile img[src="/static/ducks/developer.svg"]')).to_be_visible()
+    ok("agent creation, persistent duck selection, tools off by default")
     page.locator('button[data-action="start-agent"]').first.click()
     if REAL:
         send("Reply with BROWSER_MODEL_OK, no other text.")

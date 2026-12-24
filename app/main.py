@@ -52,6 +52,7 @@ class ProviderPayload(BaseModel):
     enabled: bool = True
 
 class AgentPayload(BaseModel):
+    avatar: str | None = Field(default=None, pattern="^(mallard|developer|scout|planner|creative|guard|helper)$")
     name: str = Field(min_length=2, max_length=80)
     description: str = Field(default="", max_length=1500)
     instructions: str = Field(min_length=1, max_length=16000)
@@ -196,7 +197,7 @@ def handoff_ids(db):
     return result
 
 def agent_json(a, granted=(), handoffs=()):
-    return {"id": a.id, "tools": list(granted), "handoffs": list(handoffs), "name": a.name, "description": a.description, "instructions": a.instructions, "model": a.model, "provider_id": a.provider_id, "temperature": a.temperature, "enabled": a.enabled}
+    return {"id": a.id, "avatar": a.avatar, "tools": list(granted), "handoffs": list(handoffs), "name": a.name, "description": a.description, "instructions": a.instructions, "model": a.model, "provider_id": a.provider_id, "temperature": a.temperature, "enabled": a.enabled}
 
 def validate_endpoint(url):
     u = urlparse(url)
@@ -411,7 +412,7 @@ def set_handoffs(db, actor, agent_id, targets):
 @app.post("/api/agents", status_code=201)
 def create_agent(payload: AgentPayload, auth=Depends(auth_admin), db: Session = Depends(db_session)):
     if not db.get(Provider, payload.provider_id): fail(422, "Provider not found")
-    a = Agent(**payload.model_dump(exclude={"tools", "handoffs"}))
+    a = Agent(**payload.model_dump(exclude={"tools", "handoffs"}, exclude_none=True))
     db.add(a); db.flush(); granted = set_grants(db, auth[0].id, a.id, payload.tools); targets = set_handoffs(db, auth[0].id, a.id, payload.handoffs)
     audit(db, auth[0].id, "agent.created", str(a.id)); db.commit()
     return agent_json(a, granted, targets)
@@ -421,7 +422,7 @@ def update_agent(agent_id: int, payload: AgentPayload, auth=Depends(auth_admin),
     a = db.get(Agent, agent_id)
     if not a: fail(404, "Agent not found")
     if not db.get(Provider, payload.provider_id): fail(422, "Provider not found")
-    for k,v in payload.model_dump(exclude={"tools", "handoffs"}).items(): setattr(a,k,v)
+    for k,v in payload.model_dump(exclude={"tools", "handoffs"}, exclude_none=True).items(): setattr(a,k,v)
     granted = set_grants(db, auth[0].id, a.id, payload.tools); targets = set_handoffs(db, auth[0].id, a.id, payload.handoffs)
     audit(db, auth[0].id, "agent.updated", str(a.id)); db.commit()
     return agent_json(a, granted, targets)
