@@ -1,9 +1,11 @@
 """Persistent database schema and application-owned configuration."""
 import os
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, create_engine, event, false, inspect, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from sqlalchemy.pool import NullPool
 
@@ -214,11 +216,22 @@ def upgrade(conn, revision="head"):
     check_adoptable(conn)
     command.upgrade(alembic_config(conn), revision)
 
+def enable_wal(seconds=30):
+    """The mode is stored in the file. SQLite ignores busy_timeout for this change, so wait for other processes here."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            with engine.connect() as conn:
+                conn.exec_driver_sql("PRAGMA journal_mode=WAL")
+            return
+        except OperationalError:
+            if time.monotonic() > deadline: raise
+            time.sleep(.05)
+
 def migrate():
     """Create, adopt or upgrade the database in one transaction. A failure leaves it unchanged."""
     if IS_SQLITE:
-        with engine.connect() as conn:
-            conn.exec_driver_sql("PRAGMA journal_mode=WAL")
+        enable_wal()
     with maintenance_engine().begin() as conn:
         if not IS_SQLITE:
             exclusive(conn, LOCK_MIGRATE)

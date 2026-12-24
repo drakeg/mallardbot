@@ -15,6 +15,8 @@ Put settings in a `.env` file beside `compose.yaml`.
 
 `docker compose up -d --build`, then open `http://<host IP>:8098` from any device. If other devices cannot connect, allow Docker through the host's firewall. Leave `MALLARDBOT_PUBLIC_URL` unset if you use both `localhost` and the IP address.
 
+Docker Desktop on Mac and Windows hides device addresses, so all devices share one failed sign-in limit: ten failures in five minutes pause sign-in for everyone.
+
 ## HTTPS
 
 With a domain that points to the host and ports 80 and 443 open:
