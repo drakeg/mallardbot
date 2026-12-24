@@ -22,3 +22,5 @@
 | P2 | Inbound connectors | MCP, Telegram and Discord bots, webhook triggers |
 | P2 | Distribution | Signed desktop wrapper and installable PWA |
 | P3 | SMB commercialization | Workflow-specific templates, customer interviews, pricing pilot |
+
+Provider reliability increment: discovery diagnostics and model-list validation implemented; live tool calling and broader compatibility remain open.

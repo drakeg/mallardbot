@@ -3,7 +3,7 @@ const $ = (sel, root=document) => root.querySelector(sel);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
 let state = {claimed:true, user:null, agents:[], chats:[], branding:{site_name:"MallardBot",accent_color:"#5bd5bd"}};
 let tools=[], files=[], live=new Map(), pollTimer;
-let providers=[], users=[], audits=[], screen="home", chatId=null, chatData=null, editId=null, editingProvider=null, schedules=[], connectors=[], editingConnector=null, inbox={unread:0,items:[]}, inboxTimer, editingSchedule=null, scheduleTimer, discovered=[], toastTimer;
+let providers=[], users=[], audits=[], screen="home", chatId=null, chatData=null, editId=null, editingProvider=null, schedules=[], connectors=[], editingConnector=null, inbox={unread:0,items:[]}, inboxTimer, editingSchedule=null, scheduleTimer, discovered=[], discoveredProvider=null, toastTimer;
 const admin = () => state.user && ["owner","admin"].includes(state.user.role);
 const brand = () => esc(state.branding.site_name);
 function toast(message,error=false) {
@@ -108,7 +108,7 @@ function modelsScreen(){
  return '<main class="content"><div class="space"><div><p class="eyebrow">Model independence</p><h1>Bring your own intelligence.</h1><p class="lede">Run Ollama, LM Studio, llama.cpp, vLLM, or any OpenAI-compatible API. Your model credentials stay on your server.</p></div>'+
  (admin()?button("＋ Add connection","add-provider","primary"):"")+'</div>'+
  '<div class="panel">'+(providers.length?providers.map(p=>'<div class="listrow"><div class="inline"><div class="avatar">◈</div><div><strong>'+esc(p.name)+'</strong><p>'+esc(p.base_url)+' · '+(p.has_key?"API key saved":"No API key")+'</p></div></div><div class="actions">'+button("Test & list models","test-provider","small",'data-id="'+p.id+'"')+(admin()?button("Configure","edit-provider","small",'data-id="'+p.id+'"'):"")+'</div></div>').join(""):'<p>No connections yet.</p>')+'</div>'+
- (discovered.length?'<div class="section panel"><h3>Discovered models</h3><p class="hint">'+discovered.map(esc).join(" · ")+'</p></div>':"")+
+ (discoveredProvider!==null?'<div class="section panel"><h3>Discovered models — '+esc(providers.find(p=>p.id===discoveredProvider)?.name||"Provider")+'</h3><p class="hint">'+(discovered.map(esc).join(" · ")||"No models listed. Install a model or enter its identifier manually.")+'</p></div>':"")+
  '<div class="section panel"><h3>Quick connection examples</h3><p class="hint"><strong>Ollama:</strong> http://127.0.0.1:11434/v1 (direct install) · http://host.docker.internal:11434/v1 (Docker on Mac)'+
  '<br><strong>LM Studio:</strong> http://127.0.0.1:1234/v1 · <strong>vLLM:</strong> https://your-server.example/v1</p></div></main>';
 }
@@ -351,7 +351,7 @@ document.addEventListener("click",async event=>{
    case "run-schedule":await api("/api/schedules/"+id+"/run",{method:"POST"});toast("Run queued");await loadSchedules();break;
    case "toggle-schedule":{const s=schedules.find(x=>x.id===id);await api("/api/schedules/"+id,{method:"PUT",body:JSON.stringify({...s,enabled:!s.enabled})});await loadSchedules();break;}
    case "delete-schedule":if(confirm("Delete this schedule and its run history? Conversations you replied in are kept.")){await api("/api/schedules/"+id,{method:"DELETE"});editingSchedule=null;await loadSchedules();}break;
-   case "test-provider":{const data=await api("/api/providers/"+id+"/models");discovered=data.models;toast("Connected. Found "+discovered.length+" models.");render();break;}
+   case "test-provider":{discovered=[];discoveredProvider=null;render();const data=await api("/api/providers/"+id+"/models");discovered=data.models;discoveredProvider=id;toast("Connected. Found "+discovered.length+" models.");render();break;}
    case "discover-agent":{const id=Number($("#agent-provider").value);const data=await api("/api/providers/"+id+"/models");discovered=data.models;const dl=$("#model-options");dl.innerHTML=discovered.map(m=>'<option value="'+esc(m)+'"></option>').join("");toast("Found "+discovered.length+" models.");break;}
    case "delete-agent":if(confirm("Delete this unused agent?")){await api("/api/agents/"+id,{method:"DELETE"});editId=null;await refresh()}break;
    case "delete-provider":if(confirm("Delete this connection?")){await api("/api/providers/"+id,{method:"DELETE"});editingProvider=null;await refresh()}break;
