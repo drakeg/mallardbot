@@ -1,6 +1,5 @@
 """Workspace containment and SSRF rules."""
-import asyncio, os, tempfile, threading
-os.environ.setdefault("MALLARDBOT_DATA_DIR", tempfile.mkdtemp(prefix="mallardbot-test-"))
+import asyncio, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import pytest
 from app import tools

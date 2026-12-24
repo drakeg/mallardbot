@@ -1,0 +1,23 @@
+# PostgreSQL: POSTGRES_PASSWORD=<letters and digits> docker compose -f compose.yaml -f deploy/compose.postgres.yaml up -d --build
+services:
+  mallardbot:
+    environment:
+      DATABASE_URL: "postgresql://mallardbot:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres/mallardbot"
+    depends_on:
+      postgres:
+        condition: service_healthy
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: mallardbot
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U mallardbot"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+volumes:
+  postgres-data:

@@ -17,6 +17,25 @@ jobs:
       - run: python -m compileall -q app
       - run: python -m pytest -q
       - run: node --check static/app.js
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: ci-only
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -h 127.0.0.1" --health-interval 3s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q
+        env:
+          MALLARDBOT_TEST_POSTGRES: postgresql://postgres:ci-only@127.0.0.1:5432/postgres
   browser:
     runs-on: ubuntu-latest
     steps:
@@ -33,3 +52,4 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: docker build -t mallardbot:ci .
+      - run: scripts/docker_smoke.sh

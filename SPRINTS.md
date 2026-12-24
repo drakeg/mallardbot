@@ -10,7 +10,7 @@ Status: functional MVP verified locally, CI correction in PR.
 - [x] Validate complete local browser owner → model → agent → chat workflow with live Ollama
 - [x] Validate clean Docker image build and healthy local HTTP server
 - [x] Green GitHub Actions required checks after import-path correction
-- [ ] Test backup/restore and production PostgreSQL concurrency
+- [x] Test backup/restore and production PostgreSQL concurrency
 
 ## Sprint 1 — Tool-capable agents and usability
 Acceptance: authenticated user can give an agent an explicit limited tool grant; every sensitive action requires approval, is logged and is cancellable.
@@ -23,7 +23,10 @@ Acceptance: authenticated user can give an agent an explicit limited tool grant;
 
 ## Sprint 2 — Scheduling, channels and multi-agent collaboration
 Acceptance: time-triggered actions are persisted, can be disabled and resume correctly after restart.
-- [ ] Scheduler, idempotent queue, retry and status dashboard
+- [x] Alembic migrations adopting v0.1/v0.2 databases; PostgreSQL suite in CI
+- [x] Backup/restore command and trusted-proxy, host and origin validation
+- [x] Scheduler, idempotent queue, retry and status dashboard
+- [ ] Notify users of failed runs and pending approvals
 - [ ] Structured multi-agent handoffs
 - [ ] Telegram/Discord via official APIs, gated by credentials and policies
 - [ ] Email/webhook/MCP integrations
@@ -31,6 +34,6 @@ Acceptance: time-triggered actions are persisted, can be disabled and resume cor
 ## Sprint 3 — Commercial pilot
 Acceptance: SMB can install, create users, connect private models, and complete a representative workflow without developer help.
 - [ ] Multi-tenancy decision and enterprise SSO feasibility
-- [ ] Backup/restore assistant and deployment portability
+- [ ] Backup/restore from the browser (command line done, portable between SQLite and PostgreSQL)
 - [ ] Customer interview, priced pilot, onboarding and support workflow
 - [ ] Observability, threat model, accessibility and releases

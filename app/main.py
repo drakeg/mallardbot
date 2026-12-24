@@ -1,32 +1,41 @@
 """MallardBot: model-independent, self-hosted multi-agent assistant."""
 import ipaddress
+import asyncio
 import json
 import os
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
-from sqlalchemy import select, func, text, delete, update
+from pydantic import BaseModel, Field, model_validator
+from sqlalchemy import select, func, delete, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from .db import SessionLocal, IS_SQLITE, User, LoginSession, Provider, Agent, Chat, Message, Setting, Audit, AgentTool, Run, ToolCall, now
-from . import runner, tools
+from .db import SessionLocal, LOCK_BOOTSTRAP, exclusive, migrate, User, LoginSession, Provider, Agent, Chat, Message, Setting, Audit, AgentTool, Run, ToolCall, Schedule, ScheduleJob, now
+from . import runner, scheduler, tools
+from .proxy import EdgeConfig, EdgeMiddleware
 from .security import decrypt, encrypt, hash_password, valid_password, new_session, token_hash
 
-MAX_ACTIVE_RUNS = 4
+MAX_SCHEDULES = 20
+EDGE = EdgeConfig.from_env()  # Invalid proxy settings stop startup.
 
 @asynccontextmanager
 async def lifespan(_):
+    migrate()
     runner.recover()
+    ticking = asyncio.create_task(scheduler.loop())
     yield
+    ticking.cancel()
     await runner.shutdown()
 
-app = FastAPI(title="MallardBot", version="0.2.0", lifespan=lifespan, docs_url=None, redoc_url=None)
+app = FastAPI(title="MallardBot", version="0.3.0", lifespan=lifespan, docs_url=None, redoc_url=None)
+app.add_middleware(EdgeMiddleware, config=EDGE)
 STATIC = os.path.join(os.path.dirname(__file__), "..", "static")
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 ATTEMPTS = defaultdict(deque)
@@ -65,6 +74,29 @@ class MessagePayload(BaseModel):
 class ChatPayload(BaseModel):
     agent_id: int
 
+class SchedulePayload(BaseModel):
+    """Either every_minutes, or at_time with days (Monday is 0) in a named time zone."""
+    name: str = Field(min_length=2, max_length=80)
+    agent_id: int
+    prompt: str = Field(min_length=1, max_length=20000)
+    every_minutes: int | None = Field(default=None, ge=15, le=10080)
+    at_time: str = Field(default="", pattern=r"^(([01][0-9]|2[0-3]):[0-5][0-9])?$")
+    days: list[int] = Field(default=[], max_length=7)
+    timezone: str = Field(default="UTC", max_length=64)
+    enabled: bool = True
+
+    @model_validator(mode="after")
+    def check_timing(self):
+        if bool(self.every_minutes) == bool(self.at_time) or bool(self.at_time) != bool(self.days):
+            raise ValueError("Choose either an interval, or a time with at least one day")
+        if any(d not in range(7) for d in self.days):
+            raise ValueError("Days are 0 (Monday) to 6 (Sunday)")
+        try:
+            ZoneInfo(self.timezone)
+        except (ValueError, KeyError, OSError):
+            raise ValueError("Unknown time zone")
+        return self
+
 class SettingsPayload(BaseModel):
     site_name: str = Field(min_length=2, max_length=80)
     accent_color: str = Field(pattern=r"^#[0-9a-fA-F]{6}$")
@@ -91,7 +123,7 @@ def fail(status, message):
     raise HTTPException(status, message)
 
 def cookie_response(response, token, request):
-    secure = os.getenv("MALLARDBOT_SECURE_COOKIE", "0") == "1" or request.url.scheme == "https"
+    secure = EDGE.secure_cookie or request.url.scheme == "https"
     response.set_cookie(COOKIE_NAME, token, max_age=604800, httponly=True, secure=secure, samesite="strict", path="/")
 
 def current_auth(request: Request, db: Session = Depends(db_session)):
@@ -151,6 +183,11 @@ def validate_endpoint(url):
             fail(422, "Plain HTTP is restricted to loopback or private LAN models. Use HTTPS for remote servers.")
     return url.rstrip("/")
 
+def chat_list(db, user):
+    # Scheduled conversations are listed with their schedule instead.
+    scheduled = select(ScheduleJob.chat_id).where(ScheduleJob.chat_id.is_not(None))
+    return [{"id": c.id, "title": c.title, "agent_id": c.agent_id} for c in db.scalars(select(Chat).where(Chat.user_id == user.id, Chat.id.not_in(scheduled)).order_by(Chat.id.desc()))]
+
 def public_settings(db):
     return {"site_name": (db.get(Setting, "site_name") or Setting(value="MallardBot")).value,
             "accent_color": (db.get(Setting, "accent_color") or Setting(value="#5bd5bd")).value}
@@ -176,34 +213,26 @@ def state(request: Request, db: Session = Depends(db_session)):
             base["csrf"] = sess.csrf_token
             granted = grants(db)
             base["agents"] = [agent_json(a, granted[a.id]) for a in db.scalars(select(Agent).where(Agent.enabled == True).order_by(Agent.id)).all()]
-            base["chats"] = [{"id": c.id, "title": c.title, "agent_id": c.agent_id} for c in db.scalars(select(Chat).where(Chat.user_id == user.id).order_by(Chat.id.desc())).all()]
+            base["chats"] = chat_list(db, user)
     return base
 
 @app.post("/api/bootstrap", status_code=201)
 def bootstrap(payload: Credentials, request: Request, response: Response, db: Session = Depends(db_session)):
-    # Atomic one-owner claim. SQLite transaction obtains a write lock before reading.
-    try:
-        if IS_SQLITE:
-            db.execute(text("BEGIN IMMEDIATE"))
-        if db.scalar(select(func.count(User.id))) != 0:
-            fail(409, "This installation has already been claimed")
-        user = User(username=payload.username.strip(), password_hash=hash_password(payload.password), role="owner")
-        db.add(user)
-        db.flush()
-        default_ollama = "http://host.docker.internal:11434/v1" if os.path.exists("/.dockerenv") else "http://127.0.0.1:11434/v1"
-        db.add(Provider(name="Local Ollama", base_url=default_ollama))
-        db.add(Setting(key="site_name", value="MallardBot"))
-        db.add(Setting(key="accent_color", value="#5bd5bd"))
-        token, h, csrf, expires = new_session()
-        db.add(LoginSession(user_id=user.id, token_hash=h, csrf_token=csrf, expires_at=expires))
-        audit(db, user.id, "installation.claimed")
-        db.commit()
-    except HTTPException:
-        db.rollback()
-        raise
-    except Exception:
-        db.rollback()
-        raise
+    # Atomic one-owner claim: the lock is held from before the count until commit.
+    exclusive(db, LOCK_BOOTSTRAP)
+    if db.scalar(select(func.count(User.id))) != 0:
+        fail(409, "This installation has already been claimed")
+    user = User(username=payload.username, password_hash=hash_password(payload.password), role="owner")
+    db.add(user)
+    db.flush()
+    default_ollama = "http://host.docker.internal:11434/v1" if os.path.exists("/.dockerenv") else "http://127.0.0.1:11434/v1"
+    db.add(Provider(name="Local Ollama", base_url=default_ollama))
+    db.add(Setting(key="site_name", value="MallardBot"))
+    db.add(Setting(key="accent_color", value="#5bd5bd"))
+    token, h, csrf, expires = new_session()
+    db.add(LoginSession(user_id=user.id, token_hash=h, csrf_token=csrf, expires_at=expires))
+    audit(db, user.id, "installation.claimed")
+    db.commit()
     cookie_response(response, token, request)
     return {"user": user_json(user)}
 
@@ -331,13 +360,15 @@ def delete_agent(agent_id: int, auth=Depends(auth_admin), db: Session = Depends(
     if not a: fail(404, "Agent not found")
     if db.scalar(select(func.count(Chat.id)).where(Chat.agent_id == a.id)):
         fail(409, "Agent has conversations. Disable it instead to preserve history.")
+    if db.scalar(select(func.count(Schedule.id)).where(Schedule.agent_id == a.id)):
+        fail(409, "Agent is used by a schedule. Disable it instead.")
     db.execute(delete(AgentTool).where(AgentTool.agent_id == a.id))
     db.delete(a); audit(db, auth[0].id, "agent.deleted", str(agent_id)); db.commit()
     return {"ok": True}
 
 @app.get("/api/chats")
 def get_chats(auth=Depends(current_auth), db: Session = Depends(db_session)):
-    return [{"id": c.id, "title": c.title, "agent_id": c.agent_id} for c in db.scalars(select(Chat).where(Chat.user_id == auth[0].id).order_by(Chat.id.desc())).all()]
+    return chat_list(db, auth[0])
 
 @app.post("/api/chats", status_code=201)
 def create_chat(payload: ChatPayload, auth=Depends(current_auth), db: Session = Depends(db_session)):
@@ -385,37 +416,16 @@ async def delete_chat(chat_id: int, auth=Depends(current_auth), db: Session = De
         db.rollback()  # Release the read snapshot while the run records its final state.
         await runner.cancel(run.id)
         c = own_chat(db, chat_id, auth[0].id)
-    db.execute(delete(ToolCall).where(ToolCall.chat_id == c.id))
-    db.execute(delete(Run).where(Run.chat_id == c.id))
-    db.execute(delete(Message).where(Message.chat_id == c.id))
-    db.delete(c); db.commit()
+    runner.delete_chat_rows(db, c.id); db.commit()
     return {"ok": True}
 
 def begin_run(db, chat, user, content=None):
-    """Store the user message and open a run. A partial unique index allows one active run per chat."""
-    agent = db.get(Agent, chat.agent_id)
-    provider = db.get(Provider, agent.provider_id) if agent else None
-    if not agent or not provider or not agent.enabled or not provider.enabled:
-        fail(409, "Agent or model provider is disabled")
-    active = db.scalar(select(func.count(Run.id)).join(Chat, Chat.id == Run.chat_id).where(Chat.user_id == user.id, Run.status == "running"))
-    if active >= MAX_ACTIVE_RUNS:
-        fail(429, "Too many responses in progress. Wait for one to finish.")
     try:
-        run = Run(chat_id=chat.id)
-        db.add(run); db.flush()
-        if content is not None:
-            db.add(Message(chat_id=chat.id, role="user", content=content))
-            if chat.title == "New conversation": chat.title = content[:75]
-        else:
-            newest = db.scalar(select(Message).where(Message.chat_id == chat.id).order_by(Message.id.desc()).limit(1))
-            if not newest: fail(409, "There is nothing to retry")
-            # Replace the final answer, but keep steps whose tools already ran.
-            if newest.role == "assistant" and not db.scalar(select(func.count(ToolCall.id)).where(ToolCall.message_id == newest.id)):
-                db.delete(newest)
-        db.commit()
-    except IntegrityError:
+        run = runner.open_run(db, chat, user, content)
+    except runner.Rejected as exc:
         db.rollback()
-        fail(409, "This conversation already has a response in progress. Approve, deny or stop it first.")
+        fail(exc.status, str(exc))
+    db.commit()
     return runner.start(run.id, chat.id, user.id)
 
 def stream(handle):
@@ -499,6 +509,71 @@ def put_file(payload: FilePayload, auth=Depends(current_auth)):
 @app.delete("/api/files")
 def remove_file(path: str, auth=Depends(current_auth)):
     file_action(tools.delete_file, auth[0].id, path)
+    return {"ok": True}
+
+def utc(value):
+    return value.isoformat(timespec="seconds") + "Z" if value else None
+
+def schedule_json(db, s):
+    jobs = db.scalars(select(ScheduleJob).where(ScheduleJob.schedule_id == s.id).order_by(ScheduleJob.id.desc()).limit(10)).all()
+    return {"id": s.id, "name": s.name, "agent_id": s.agent_id, "prompt": s.prompt, "every_minutes": s.every_minutes, "at_time": s.at_time,
+            "days": [int(d) for d in s.days], "timezone": s.timezone, "enabled": s.enabled, "next_due_at": utc(s.next_due_at) if s.enabled else None,
+            "jobs": [{"id": j.id, "status": j.status, "due_at": utc(j.due_at), "attempts": j.attempts, "error": j.error, "chat_id": j.chat_id,
+                      "next_attempt_at": utc(j.next_attempt_at) if j.status == "queued" else None, "finished_at": utc(j.finished_at)} for j in jobs]}
+
+def own_schedule(db, schedule_id, user_id):
+    s = db.get(Schedule, schedule_id)
+    if not s or s.user_id != user_id: fail(404, "Schedule not found")
+    return s
+
+def apply_schedule(db, s, payload):
+    agent = db.get(Agent, payload.agent_id)
+    if not agent or (not agent.enabled and agent.id != s.agent_id): fail(422, "Choose an active agent")
+    values = {**payload.model_dump(), "days": "".join(str(d) for d in sorted(set(payload.days)))}
+    timing = ("every_minutes", "at_time", "days", "timezone", "enabled")
+    changed = any(getattr(s, k) != values[k] for k in timing)
+    for k, v in values.items(): setattr(s, k, v)
+    if changed:  # Resuming or retiming starts from now; missed times are not replayed.
+        at = now()
+        s.next_due_at = at + timedelta(minutes=s.every_minutes) if s.every_minutes else scheduler.next_due(s, at)
+
+@app.get("/api/schedules")
+def get_schedules(auth=Depends(current_auth), db: Session = Depends(db_session)):
+    return [schedule_json(db, s) for s in db.scalars(select(Schedule).where(Schedule.user_id == auth[0].id).order_by(Schedule.id)).all()]
+
+@app.post("/api/schedules", status_code=201)
+def create_schedule(payload: SchedulePayload, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    if db.scalar(select(func.count(Schedule.id)).where(Schedule.user_id == auth[0].id)) >= MAX_SCHEDULES:
+        fail(409, f"You can have up to {MAX_SCHEDULES} schedules")
+    s = Schedule(user_id=auth[0].id)
+    apply_schedule(db, s, payload)
+    db.add(s); db.flush(); audit(db, auth[0].id, "schedule.created", f"schedule={s.id} agent={s.agent_id}"); db.commit()
+    return schedule_json(db, s)
+
+@app.put("/api/schedules/{schedule_id}")
+def update_schedule(schedule_id: int, payload: SchedulePayload, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    s = own_schedule(db, schedule_id, auth[0].id)
+    apply_schedule(db, s, payload)
+    if not s.enabled: scheduler.cancel_queued(db, s.id, "The schedule was paused.")
+    audit(db, auth[0].id, "schedule.updated", f"schedule={s.id} enabled={s.enabled}"); db.commit()
+    return schedule_json(db, s)
+
+@app.post("/api/schedules/{schedule_id}/run", status_code=202)
+def run_schedule(schedule_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    s = own_schedule(db, schedule_id, auth[0].id)
+    try:
+        db.add(ScheduleJob(schedule_id=s.id, due_at=now()))
+        audit(db, auth[0].id, "schedule.run_requested", f"schedule={s.id}"); db.commit()
+    except IntegrityError:
+        db.rollback()
+        fail(409, "This schedule already has a run in progress")
+    return schedule_json(db, s)
+
+@app.delete("/api/schedules/{schedule_id}")
+async def delete_schedule(schedule_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    s = own_schedule(db, schedule_id, auth[0].id)
+    audit(db, auth[0].id, "schedule.deleted", f"schedule={s.id}")
+    await scheduler.remove(db, s)
     return {"ok": True}
 
 @app.get("/api/settings")

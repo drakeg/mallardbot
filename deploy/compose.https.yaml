@@ -1,0 +1,29 @@
+# HTTPS with Caddy: MALLARDBOT_DOMAIN=ai.example.com docker compose -f compose.yaml -f deploy/compose.https.yaml up -d --build
+services:
+  mallardbot:
+    ports: !reset []  # Only Caddy is published.
+    environment:
+      MALLARDBOT_PUBLIC_URL: "https://${MALLARDBOT_DOMAIN:?Set MALLARDBOT_DOMAIN}"
+      MALLARDBOT_TRUSTED_PROXIES: 172.30.98.2
+    networks:
+      default: {}
+      edge: {}
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    command: caddy reverse-proxy --from "https://${MALLARDBOT_DOMAIN}" --to mallardbot:8080
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy-data:/data
+    networks:
+      edge:
+        ipv4_address: 172.30.98.2
+networks:
+  edge:
+    ipam:
+      config:
+        - subnet: 172.30.98.0/24
+volumes:
+  caddy-data:

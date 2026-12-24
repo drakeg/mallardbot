@@ -2,8 +2,8 @@
 import hashlib
 import os
 import secrets
+import tempfile
 from datetime import timedelta
-from pathlib import Path
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError, VerificationError
 from cryptography.fernet import Fernet
@@ -15,9 +15,15 @@ KEY_PATH = DATA_DIR / "encryption.key"
 def cipher():
     # Never overwrite the key: restored database secrets need the original key.
     if not KEY_PATH.exists():
-        fd = os.open(str(KEY_PATH), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd, temp = tempfile.mkstemp(dir=DATA_DIR, prefix=".key-")  # Created with mode 0600.
         with os.fdopen(fd, "wb") as f:
             f.write(Fernet.generate_key())
+        try:
+            os.link(temp, KEY_PATH)  # Atomic and never replaces a key another request just made.
+        except FileExistsError:
+            pass
+        finally:
+            os.unlink(temp)
     return Fernet(KEY_PATH.read_bytes())
 
 def encrypt(value: str) -> str:

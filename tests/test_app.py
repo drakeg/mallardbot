@@ -1,11 +1,9 @@
 """API end-to-end regression: bootstrap, permissions, model routing, persistence."""
-import os
-import tempfile
-from pathlib import Path
-os.environ["MALLARDBOT_DATA_DIR"] = tempfile.mkdtemp(prefix="mallardbot-test-")
 from fastapi.testclient import TestClient
 from app.main import app
-from app.db import SessionLocal, Setting
+from app.db import SessionLocal, Setting, migrate
+
+migrate()
 
 client = TestClient(app)
 OWNER = {"username": "operator", "password": "safe-password-1234"}
