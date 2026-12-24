@@ -11,7 +11,7 @@ Your agents. Your models. Your control.
 
 **MallardBot** is an independently developed, self-hosted AI agent workspace for people and small teams who want to use their **own models**. Connect any OpenAI-compatible endpoint, including Ollama, LM Studio, vLLM, llama.cpp, or a private inference gateway. Configure private LAN HTTP endpoints (RFC1918) or authenticated HTTPS servers without changing application code.
 
-## What works (v0.2.0 candidate)
+## What works (v0.3.0 candidate)
 
 - Browser-first workspace with configurable branding and responsive design
 - First-run owner setup; no preset admin credentials or setup token
@@ -23,11 +23,12 @@ Your agents. Your models. Your control.
 - Streaming responses with stop, retry and regenerate; a response keeps running if you close the tab
 - Agent tools, off by default: current time, list/read/write workspace files, fetch public web pages
 - Per-call approval for file writes and web requests, recorded in the audit log
+- Schedules: run an agent at set times or intervals, with retries, catch-up after downtime and a run history
 - Private text-file workspace for each user, and a mobile conversation picker
-- Docker Compose local server, health check, SQLite storage and optional PostgreSQL through `DATABASE_URL`
+- Docker Compose local server, health check, SQLite or PostgreSQL storage, automatic database upgrades, and one-file backup and restore
 - API, tool-security and browser tests in GitHub Actions and documentation
 
-This is a **chat-based agent workspace**, not an autonomous computer-use bot. Scheduled jobs, connectors and desktop/mobile clients are planned, not shipped.
+This is a **chat-based agent workspace**, not an autonomous computer-use bot. Connectors, agent-to-agent handoffs and desktop/mobile clients are planned, not shipped.
 
 ## Quick start
 
@@ -37,7 +38,7 @@ This is a **chat-based agent workspace**, not an autonomous computer-use bot. Sc
 docker compose up -d --build
 ```
 
-Open **http://localhost:8098** from the Docker host, create the first owner account, then go to **Models** and configure your endpoint. Inside Docker the first-run Ollama connection defaults to `http://host.docker.internal:11434/v1` (Ollama must be listening on an accessible host interface). For an installed Python environment use `http://127.0.0.1:11434/v1`.
+Open **http://localhost:8098**, or `http://<this computer's IP>:8098` from another device on your network. Create the first owner account **right away**: until you do, anyone on the network can claim it. Then go to **Models** and configure your endpoint. Inside Docker the first-run Ollama connection defaults to `http://host.docker.internal:11434/v1` (Ollama must be listening on an accessible host interface). For an installed Python environment use `http://127.0.0.1:11434/v1`.
 
 **Local Python development:**
 
@@ -45,7 +46,7 @@ Open **http://localhost:8098** from the Docker host, create the first owner acco
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -r requirements-dev.txt
-uvicorn app.main:app --host 127.0.0.1 --port 8098
+uvicorn app.main:app --host 127.0.0.1 --port 8098 --no-proxy-headers
 ```
 
 Open the web app and complete first-run owner creation. Set up a model provider, discover your models, create an agent, and start a conversation.
@@ -64,31 +65,43 @@ Edit an agent to grant tools. An agent with no grants cannot use any, and the mo
 - Granting both file reading and web fetching lets a model put file contents in a URL. Check the full address before approving.
 - A turn stops after 8 model steps. After a server restart, unfinished responses are marked interrupted and pending approvals remain.
 
+## Schedules
+
+Open **Schedules**, pick an agent, write the prompt, and choose days and a time or an interval of 15 minutes to 7 days. Each run is its own conversation.
+
+- Tools that ask first still wait for approval; the run shows **Needs approval**. Later runs are skipped until it is decided.
+- Model outages are retried twice, after 1 and 5 minutes. A run interrupted by a restart is retried the same way, without repeating tools that already ran.
+- If the server was off, one catch-up run starts when it returns. Pausing and resuming does not replay missed times.
+- The newest 50 runs per schedule are kept. Older ones are deleted with their conversations, unless you replied in them. Each user can have 20 schedules.
+
 ## Security and deployment
 
-The first owner claim is atomic for SQLite. Claim the server on a **private or local network** before opening it more broadly. The Docker Compose default binds **127.0.0.1**, never all interfaces. For LAN tests set `MALLARDBOT_BIND=0.0.0.0` and protect the network. Do not expose plain HTTP to the internet. Behind an HTTPS proxy set `MALLARDBOT_SECURE_COOKIE=1`.
+Docker Compose listens on **all network interfaces**, so other devices on your network can use it. Set `MALLARDBOT_BIND=127.0.0.1` to limit it to this computer. LAN traffic is plain HTTP and can be read by others on that network. Do not forward this port to the internet; use HTTPS instead.
 
-Provider URLs are administrator-configurable and must use HTTPS unless on a permitted loopback address, RFC1918 private network, Docker host alias, or `.local` hostname. LAN HTTP is not encrypted; restrict those networks to trusted operators. Provider credentials are encrypted with a key stored at `/data/encryption.key`, which **must** be backed up with the database. Never commit the data directory. Model servers must enforce their own network access. For remote model endpoints, use an HTTPS reverse proxy and authentication.
+See [deployment](docs/DEPLOYMENT.md) for HTTPS, reverse proxies, PostgreSQL, upgrades, and backup and restore.
 
-`DATABASE_URL` is an *infrastructure bootstrap* setting (default SQLite). PostgreSQL connection strings using `postgresql+psycopg://` are supported by SQLAlchemy, but production migration and concurrency validation are still pending. Run a **single app process**: active responses are held in memory. Avoid multiple app instances until migration strategy is released.
+Provider URLs are administrator-configurable and must use HTTPS unless on a permitted loopback address, RFC1918 private network, Docker host alias, or `.local` hostname. LAN HTTP is not encrypted; restrict those networks to trusted operators. Provider credentials are encrypted with a key stored at `/data/encryption.key`, which the backup command includes. Never commit the data directory. Model servers must enforce their own network access. For remote model endpoints, use an HTTPS reverse proxy and authentication.
+
+Run a **single app process**: active responses are held in memory.
 
 ## Tests
 
 ```bash
 python -m pytest -q
+MALLARDBOT_TEST_POSTGRES=postgresql://user:password@127.0.0.1/postgres python -m pytest -q  # same suite on PostgreSQL
 node --check static/app.js
 python -m playwright install chromium
 python scripts/browser_smoke.py  # isolated app + scripted model server
 # Against a real model:
 MALLARDBOT_E2E_URL=http://127.0.0.1:11434/v1 MALLARDBOT_E2E_MODEL=qwen3:4b python scripts/browser_smoke.py
-docker compose build
+scripts/docker_smoke.sh  # HTTPS + PostgreSQL deployment, then restore; needs ports 80 and 443
 ```
 
-Back up the whole data directory: database, encryption key and workspaces belong together; use an independent restore directory when testing recovery. Change your password under Settings; previous sessions are revoked. Users are created or disabled in Team by an owner or delegated administrator.
+Change your password under Settings; previous sessions are revoked. Users are created or disabled in Team by an owner or delegated administrator.
 
 ## Architecture and licensing
 
-The original implementation is Python/FastAPI, SQLAlchemy, a dependency-free browser client and pluggable HTTP model adapters. It is not a fork of OpenBot and includes none of its code. The reference `openbot-hub/openbot` is licensed under **PolyForm Noncommercial 1.0.0**, not MIT; its commercial limitations prohibit simply republishing a modified commercial fork. MallardBot is an independently authored MIT project.
+The original implementation is Python/FastAPI, SQLAlchemy with Alembic migrations, a dependency-free browser client and pluggable HTTP model adapters. It is not a fork of OpenBot and includes none of its code. The reference `openbot-hub/openbot` is licensed under **PolyForm Noncommercial 1.0.0**, not MIT; its commercial limitations prohibit simply republishing a modified commercial fork. MallardBot is an independently authored MIT project.
 
 See [research notes](docs/REVERSE_ENGINEERING.md), [roadmap](BACKLOG.md), and [sprints](SPRINTS.md).
 

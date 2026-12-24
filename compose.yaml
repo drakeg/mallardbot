@@ -3,12 +3,16 @@ services:
     build: .
     restart: unless-stopped
     ports:
-      - "${MALLARDBOT_BIND:-127.0.0.1}:${MALLARDBOT_PORT:-8098}:8080"
+      # Reachable from your network. Set MALLARDBOT_BIND=127.0.0.1 for this computer only.
+      - "${MALLARDBOT_BIND:-0.0.0.0}:${MALLARDBOT_PORT:-8098}:8080"
     volumes:
       - mallardbot-data:/data
     environment:
       MALLARDBOT_DATA_DIR: /data
       MALLARDBOT_SECURE_COOKIE: "${MALLARDBOT_SECURE_COOKIE:-0}"
+      MALLARDBOT_PUBLIC_URL: "${MALLARDBOT_PUBLIC_URL:-}"
+      MALLARDBOT_TRUSTED_PROXIES: "${MALLARDBOT_TRUSTED_PROXIES:-}"
+      DATABASE_URL: "${DATABASE_URL:-}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     security_opt:

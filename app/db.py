@@ -2,22 +2,34 @@
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, create_engine, event, text
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, create_engine, event, false, inspect, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from sqlalchemy.pool import NullPool
 
 DATA_DIR = Path(os.getenv("MALLARDBOT_DATA_DIR", "./data")).expanduser()
 DATA_DIR.mkdir(parents=True, exist_ok=True)
-DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DATA_DIR / 'mallardbot.sqlite3'}")
-IS_SQLITE = DATABASE_URL.startswith("sqlite")
-engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False, "timeout": 15} if IS_SQLITE else {}, pool_pre_ping=True)
+DATABASE_URL = make_url(os.getenv("DATABASE_URL") or f"sqlite:///{DATA_DIR / 'mallardbot.sqlite3'}")
+if DATABASE_URL.drivername in ("postgres", "postgresql"):
+    DATABASE_URL = DATABASE_URL.set(drivername="postgresql+psycopg")
+IS_SQLITE = DATABASE_URL.get_backend_name() == "sqlite"
+SQLITE_ARGS = {"check_same_thread": False, "timeout": 15} if IS_SQLITE else {}
+engine = create_engine(DATABASE_URL, connect_args=SQLITE_ARGS, pool_pre_ping=True)
 if IS_SQLITE:
     @event.listens_for(engine, "connect")
     def configure_sqlite(conn, _):
         cur = conn.cursor()
         cur.execute("PRAGMA foreign_keys=ON")
         cur.execute("PRAGMA busy_timeout=15000")
-        cur.execute("PRAGMA journal_mode=WAL")
         cur.close()
+else:
+    def _clean(row):
+        clean = lambda v: v.replace("\x00", "") if isinstance(v, str) else v
+        return {k: clean(v) for k, v in row.items()} if isinstance(row, dict) else tuple(map(clean, row))
+    @event.listens_for(engine, "before_cursor_execute", retval=True)
+    def strip_nul(conn, cursor, statement, parameters, context, executemany):
+        # PostgreSQL text cannot hold NUL, which model output and pasted text may contain.
+        return statement, [_clean(p) for p in parameters] if executemany else _clean(parameters or {})
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 
 def now():
@@ -60,7 +72,7 @@ class Agent(Base):
     instructions: Mapped[str] = mapped_column(Text(), default="Be helpful, precise, and transparent.")
     provider_id: Mapped[int] = mapped_column(ForeignKey("providers.id"))
     model: Mapped[str] = mapped_column(String(200))
-    temperature: Mapped[float] = mapped_column(default=0.7)
+    temperature: Mapped[float] = mapped_column(Float(), default=0.7)
     enabled: Mapped[bool] = mapped_column(Boolean(), default=True)
 
 class Chat(Base):
@@ -109,6 +121,7 @@ class Run(Base):
     status: Mapped[str] = mapped_column(String(24), default="running")
     steps: Mapped[int] = mapped_column(Integer(), default=0)
     error: Mapped[str] = mapped_column(Text(), default="")
+    retryable: Mapped[bool] = mapped_column(Boolean(), default=False, server_default=false())
     created_at: Mapped[datetime] = mapped_column(DateTime(), default=now)
 
 class ToolCall(Base):
@@ -124,4 +137,89 @@ class ToolCall(Base):
     result: Mapped[str] = mapped_column(Text(), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(), default=now)
 
-Base.metadata.create_all(engine)
+class Schedule(Base):
+    """A saved prompt with either an interval (every_minutes) or a local time on chosen weekdays."""
+    __tablename__ = "schedules"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agents.id"), index=True)
+    name: Mapped[str] = mapped_column(String(80))
+    prompt: Mapped[str] = mapped_column(Text())
+    every_minutes: Mapped[int | None] = mapped_column(Integer())
+    at_time: Mapped[str] = mapped_column(String(5), default="")
+    days: Mapped[str] = mapped_column(String(7), default="")  # Weekday digits, Monday is 0.
+    timezone: Mapped[str] = mapped_column(String(64), default="UTC")
+    enabled: Mapped[bool] = mapped_column(Boolean(), default=True)
+    next_due_at: Mapped[datetime] = mapped_column(DateTime(), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=now)
+
+OPEN_JOB = text("status IN ('queued', 'running', 'waiting')")
+
+class ScheduleJob(Base):
+    """Queue entry. Status: queued, running, waiting (approval), completed, error, cancelled, skipped."""
+    __tablename__ = "schedule_jobs"
+    __table_args__ = (UniqueConstraint("schedule_id", "due_at", name="uq_schedule_jobs_due"),
+        Index("uq_schedule_jobs_one_open", "schedule_id", unique=True, sqlite_where=OPEN_JOB, postgresql_where=OPEN_JOB),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    schedule_id: Mapped[int] = mapped_column(ForeignKey("schedules.id", ondelete="CASCADE"))
+    due_at: Mapped[datetime] = mapped_column(DateTime())
+    status: Mapped[str] = mapped_column(String(16), default="queued", index=True)
+    attempts: Mapped[int] = mapped_column(Integer(), default=0)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(), default=now)
+    chat_id: Mapped[int | None] = mapped_column(ForeignKey("chats.id", ondelete="SET NULL"), index=True)
+    run_id: Mapped[int | None] = mapped_column(ForeignKey("runs.id", ondelete="SET NULL"))
+    error: Mapped[str] = mapped_column(Text(), default="")
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime())
+
+# --- Migrations ------------------------------------------------------------
+
+LOCK_BOOTSTRAP, LOCK_MIGRATE = 7236001, 7236002  # Application-chosen PostgreSQL advisory lock ids.
+
+def exclusive(db, lock):
+    """Serialize a critical section across threads and processes until the transaction ends."""
+    db.execute(text("BEGIN IMMEDIATE") if IS_SQLITE else text(f"SELECT pg_advisory_xact_lock({lock})"))
+
+def maintenance_engine(begin="BEGIN IMMEDIATE", **options):
+    """Single-use connections. On SQLite this makes DDL transactional, which the driver default does not."""
+    eng = create_engine(DATABASE_URL, connect_args=SQLITE_ARGS, poolclass=NullPool, **options)
+    if IS_SQLITE:
+        @event.listens_for(eng, "connect")
+        def manual(conn, _): conn.isolation_level = None
+        @event.listens_for(eng, "begin")
+        def start(conn): conn.exec_driver_sql(begin)
+    return eng
+
+# Columns that identify a database created by v0.1 or v0.2, which had no migration history.
+LEGACY = {"users": {"username", "password_hash", "role"}, "login_sessions": {"token_hash", "csrf_token"}, "providers": {"base_url", "encrypted_key"},
+    "agents": {"provider_id", "instructions"}, "chats": {"agent_id", "title"}, "messages": {"chat_id", "content"}, "settings": {"key", "value"}, "audit": {"action", "details"}}
+
+def check_adoptable(conn):
+    found = inspect(conn)
+    names = set(found.get_table_names())
+    if "alembic_version" in names or not names & set(LEGACY):
+        return
+    for table, columns in LEGACY.items():
+        if table not in names or not columns <= {c["name"] for c in found.get_columns(table)}:
+            raise RuntimeError(f"This database has tables that are not MallardBot's (problem: '{table}'). Use a separate database.")
+
+def alembic_config(conn=None):
+    from alembic.config import Config
+    config = Config()
+    config.set_main_option("script_location", str(Path(__file__).parent / "migrations"))
+    config.attributes["connection"] = conn
+    return config
+
+def upgrade(conn, revision="head"):
+    from alembic import command
+    check_adoptable(conn)
+    command.upgrade(alembic_config(conn), revision)
+
+def migrate():
+    """Create, adopt or upgrade the database in one transaction. A failure leaves it unchanged."""
+    if IS_SQLITE:
+        with engine.connect() as conn:
+            conn.exec_driver_sql("PRAGMA journal_mode=WAL")
+    with maintenance_engine().begin() as conn:
+        if not IS_SQLITE:
+            exclusive(conn, LOCK_MIGRATE)
+        upgrade(conn)

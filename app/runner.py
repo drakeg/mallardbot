@@ -7,12 +7,14 @@ import asyncio
 import json
 import httpx
 from pydantic import ValidationError
-from sqlalchemy import select, update
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import IntegrityError
 from .db import SessionLocal, Agent, AgentTool, Audit, Chat, Message, Provider, Run, ToolCall, User
 from .security import decrypt
 from .tools import MAX_RESULT_CHARS, REGISTRY, ToolError
 
 MAX_STEPS = 8
+MAX_ACTIVE_RUNS = 4
 MAX_CALLS_PER_STEP = 8
 MAX_OUTPUT_CHARS = 200_000
 MAX_ARGUMENT_CHARS = 300_000
@@ -25,7 +27,48 @@ OPEN_CALLS = ("pending", "approved", "executing")
 HANDLES: dict[int, "Handle"] = {}
 
 class RunError(Exception):
-    """A failure message that is safe to show in the browser."""
+    """A failure message that is safe to show in the browser. retry marks faults that may clear by themselves."""
+    def __init__(self, message, retry=False):
+        super().__init__(message)
+        self.retry = retry
+
+class Rejected(Exception):
+    """The run could not be opened. status is the matching HTTP code."""
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+def open_run(db, chat, user, content=None):
+    """Store the user message and open a run; the caller commits, then calls start(). A partial unique index allows one active run per chat."""
+    agent = db.get(Agent, chat.agent_id)
+    provider = db.get(Provider, agent.provider_id) if agent else None
+    if not agent or not provider or not agent.enabled or not provider.enabled:
+        raise Rejected(409, "Agent or model provider is disabled")
+    active = db.scalar(select(func.count(Run.id)).join(Chat, Chat.id == Run.chat_id).where(Chat.user_id == user.id, Run.status == "running"))
+    if active >= MAX_ACTIVE_RUNS:
+        raise Rejected(429, "Too many responses in progress. Wait for one to finish.")
+    run = Run(chat_id=chat.id)
+    try:
+        db.add(run)
+        db.flush()
+    except IntegrityError:
+        raise Rejected(409, "This conversation already has a response in progress. Approve, deny or stop it first.")
+    if content is not None:
+        db.add(Message(chat_id=chat.id, role="user", content=content))
+        if chat.title == "New conversation": chat.title = content[:75]
+    else:
+        newest = db.scalar(select(Message).where(Message.chat_id == chat.id).order_by(Message.id.desc()).limit(1))
+        if not newest: raise Rejected(409, "There is nothing to retry")
+        # Replace the final answer, but keep steps whose tools already ran.
+        if newest.role == "assistant" and not db.scalar(select(func.count(ToolCall.id)).where(ToolCall.message_id == newest.id)):
+            db.delete(newest)
+    db.flush()
+    return run
+
+def delete_chat_rows(db, chat_id):
+    for table in (ToolCall, Run, Message):
+        db.execute(delete(table).where(table.chat_id == chat_id))
+    db.execute(delete(Chat).where(Chat.id == chat_id))
 
 class Handle:
     def __init__(self, run_id, chat_id, user_id):
@@ -74,21 +117,21 @@ def recover():
             _close(db, run_id, "interrupted", "The server restarted during this run.")
         db.commit()
 
-def _close(db, run_id, status, error=""):
-    changed = db.execute(update(Run).where(Run.id == run_id, Run.status.in_(("running", "awaiting_approval"))).values(status=status, error=error)).rowcount
+def _close(db, run_id, status, error="", retry=False):
+    changed = db.execute(update(Run).where(Run.id == run_id, Run.status.in_(("running", "awaiting_approval"))).values(status=status, error=error, retryable=retry or status == "interrupted")).rowcount
     if changed and status != "completed":
         db.execute(update(ToolCall).where(ToolCall.run_id == run_id, ToolCall.status.in_(OPEN_CALLS))
             .values(status="cancelled", result="Stopped before a result was recorded."))
     return changed
 
 async def _guard(handle):
-    status, error = "completed", ""
+    status, error, retry = "completed", "", False
     try:
         status = await _loop(handle)
     except asyncio.CancelledError:
         status = handle.stop_status
     except RunError as exc:
-        status, error = "error", str(exc)
+        status, error, retry = "error", str(exc), exc.retry
     except Exception as exc:
         # Class name only: exception text may contain provider details.
         print(f"run {handle.run_id} failed: {type(exc).__name__}", flush=True)
@@ -97,7 +140,7 @@ async def _guard(handle):
         with SessionLocal() as db:
             if handle.text:
                 db.add(Message(chat_id=handle.chat_id, role="assistant", content=handle.text))
-            _close(db, handle.run_id, status, error)
+            _close(db, handle.run_id, status, error, retry)
             db.commit()
     handle.emit("end", status=status, error=error)
 
@@ -155,7 +198,7 @@ async def _loop(handle):
         url, headers, body = _load(handle)
         calls = await _stream_model(handle, url, headers, body)
         if not handle.text and not calls:
-            raise RunError("The model returned an empty response.")
+            raise RunError("The model returned an empty response.", retry=True)
         waiting = _save_step(handle, calls)
         handle.emit("step")
         if not calls:
@@ -177,13 +220,13 @@ async def _stream_model(handle, url, headers, body):
                         pass
                     elif response.status_code != 200:
                         hint = " This model may not support tools." if "tools" in body and response.status_code in (400, 422) else ""
-                        raise RunError(f"Model server returned HTTP {response.status_code}. Check the model and provider settings.{hint}")
+                        raise RunError(f"Model server returned HTTP {response.status_code}. Check the model and provider settings.{hint}", retry=response.status_code in (408, 429) or response.status_code >= 500)
                     else:
                         return await _parse(handle, response)
         except httpx.TransportError:
             # Only retry when nothing has reached the user yet.
             if last or handle.text:
-                raise RunError("Lost contact with the model server. Check that it is running, then retry.")
+                raise RunError("Lost contact with the model server. Check that it is running, then retry.", retry=True)
         except (ValueError, KeyError, TypeError, AttributeError, IndexError):
             raise RunError("The model server sent a response that could not be read.")
         await asyncio.sleep(RETRY_DELAYS[attempt])
@@ -219,7 +262,7 @@ async def _parse(handle, response):
         if data == "[DONE]" or len(handle.text) >= MAX_OUTPUT_CHARS: break
         event = json.loads(data)
         if event.get("error"):
-            raise RunError("The model server reported an error while responding.")
+            raise RunError("The model server reported an error while responding.", retry=True)
         if event.get("choices"):
             take(event["choices"][0].get("delta") or {})
     return calls

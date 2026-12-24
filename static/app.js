@@ -3,7 +3,7 @@ const $ = (sel, root=document) => root.querySelector(sel);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
 let state = {claimed:true, user:null, agents:[], chats:[], branding:{site_name:"MallardBot",accent_color:"#5bd5bd"}};
 let tools=[], files=[], live=new Map(), pollTimer;
-let providers=[], users=[], audits=[], screen="home", chatId=null, chatData=null, editId=null, editingProvider=null, discovered=[], toastTimer;
+let providers=[], users=[], audits=[], screen="home", chatId=null, chatData=null, editId=null, editingProvider=null, schedules=[], editingSchedule=null, scheduleTimer, discovered=[], toastTimer;
 const admin = () => state.user && ["owner","admin"].includes(state.user.role);
 const brand = () => esc(state.branding.site_name);
 function toast(message,error=false) {
@@ -15,14 +15,14 @@ async function api(path,opts={}) {
   if(state.csrf) headers["x-csrf-token"]=state.csrf;
   const r=await fetch(path,{credentials:"same-origin",headers,...opts});
   const data=await r.json().catch(()=>({}));
-  if(!r.ok)throw Error(typeof data.detail==="string"?data.detail:"Request failed ("+r.status+")");
+  if(!r.ok)throw Error(typeof data.detail==="string"?data.detail:Array.isArray(data.detail)&&data.detail[0]?.msg?data.detail[0].msg.replace("Value error, ",""):"Request failed ("+r.status+")");
   return data;
 }
 async function refresh() {
   state=await api("/api/state");
   document.documentElement.style.setProperty("--accent",state.branding.accent_color);
   if(state.user){
-    [providers,state.agents,state.chats,tools]=await Promise.all([api("/api/providers"),api("/api/agents"),api("/api/chats"),api("/api/tools")]);
+    [providers,state.agents,state.chats,tools,schedules]=await Promise.all([api("/api/providers"),api("/api/agents"),api("/api/chats"),api("/api/tools"),api("/api/schedules")]);
     if(admin())users=await api("/api/users");
   }
   render();
@@ -33,7 +33,7 @@ function render() {
   document.title=state.branding.site_name+" — Your AI workspace";
   if(!state.user){$("#root").innerHTML=authScreen();return;}
   $("#root").innerHTML='<div class="app"><aside class="rail">'+sidebar()+'</aside><div class="main">'+topbar()+
-    (screen==="chat"?chatScreen():screen==="agents"?agentsScreen():screen==="models"?modelsScreen():screen==="files"?filesScreen():screen==="users"?usersScreen():screen==="settings"?settingsScreen():homeScreen())+
+    (screen==="chat"?chatScreen():screen==="agents"?agentsScreen():screen==="models"?modelsScreen():screen==="files"?filesScreen():screen==="schedules"?schedulesScreen():screen==="users"?usersScreen():screen==="settings"?settingsScreen():homeScreen())+
     '<footer>Independent AI infrastructure · <a href="https://github.com/drakeg/mallardbot" target="_blank" rel="noopener">Open-source MIT</a> · Developed by Mad Mallard Solutions</footer></div></div>';
   if(screen==="chat") {const thread=$(".chat-thread"); if(thread)thread.scrollTop=thread.scrollHeight;}
 }
@@ -49,11 +49,11 @@ function authScreen() {
     '<p class="auth-caption">Your agents. Your models. Your control.</p></div></div>';
 }
 function sidebar() {
-  const navs=[["home","⌂","Workspace"],["chat","◫","Chat"],["agents","✣","Agents"],["models","◈","Models"],["files","▤","Files"]];
+  const navs=[["home","⌂","Workspace"],["chat","◫","Chat"],["agents","✣","Agents"],["models","◈","Models"],["schedules","◷","Schedules"],["files","▤","Files"]];
   if(admin())navs.push(["users","♧","Team"]);
   navs.push(["settings","⚙","Settings"]);
   return '<div class="brand"><div class="brandmark">M</div>'+brand()+'</div><nav>'+
-   navs.map(([id,s,label])=>'<button class="navbtn '+(screen===id?"active":"")+'" data-screen="'+id+'">'+icon(s)+label+'</button>').join("")+
+   navs.map(([id,s,label])=>'<button class="navbtn '+(screen===id?"active":"")+'" data-screen="'+id+'">'+icon(s)+label+(id==="schedules"&&waitingCount()?' <span class="pill" aria-label="'+waitingCount()+' need approval">'+waitingCount()+'</span>':"")+'</button>').join("")+
    '</nav><small>Conversations</small><div class="chats">'+state.chats.map(c=>'<button class="chat-link '+(screen==="chat"&&chatId===c.id?"active":"")+'" data-chat="'+c.id+'">'+esc(c.title)+'</button>').join("")+'</div>'+
    '<div class="rail-bottom"><div class="identity"><strong>'+esc(state.user.username)+'</strong><div>'+esc(state.user.role)+' account</div></div>'+
    '<button class="button flat small" data-action="logout" style="margin-top:12px">Sign out ↗</button></div>';
@@ -154,6 +154,50 @@ function filesScreen(){
   '<a class="button small" download="'+esc(f.path.split("/").pop())+'" href="/api/files/content?path='+encodeURIComponent(f.path)+'">Download</a>'+button("Delete","delete-file","small danger",'data-path="'+esc(f.path)+'"')+'</div></div>').join("")+'</div>':
  '<div class="empty"><div class="big">▤</div><h2>No files yet</h2><p class="lede">Add notes, CSVs or documents saved as text, up to 1 MB each.</p></div>')+'</main>';
 }
+const waitingCount = () => schedules.filter(s=>s.jobs.some(j=>j.status==="waiting")).length;
+const DAYS=["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];
+const JOB_LABEL={queued:"Queued",running:"Running",waiting:"Needs approval",completed:"Done",error:"Failed",cancelled:"Stopped",skipped:"Skipped"};
+const when = t => t?new Date(t).toLocaleString([],{dateStyle:"medium",timeStyle:"short"}):"";
+function timing(s){
+ if(s.every_minutes)return "Every "+(s.every_minutes%1440===0?s.every_minutes/1440+" day(s)":s.every_minutes%60===0?s.every_minutes/60+" hour(s)":s.every_minutes+" minutes");
+ const d=s.days.join("");
+ return (d==="0123456"?"Every day":d==="01234"?"Weekdays":s.days.map(x=>DAYS[x]).join(", "))+" at "+s.at_time+" ("+s.timezone+")";
+}
+function jobRow(j){
+ const note=j.status==="queued"&&j.attempts?"Attempt "+(j.attempts+1)+" at "+when(j.next_attempt_at)+". "+j.error:j.error;
+ return '<div class="listrow"><div><strong>'+esc(when(j.due_at))+'</strong>'+(note?'<p>'+esc(note)+'</p>':"")+'</div><div class="actions"><span class="pill">'+esc(JOB_LABEL[j.status]||j.status)+'</span>'+
+  (j.chat_id?button(j.status==="waiting"?"Review":"Open","open-chat","small"+(j.status==="waiting"?" primary":""),'data-id="'+j.chat_id+'"'):"")+'</div></div>';
+}
+function schedulesScreen(){
+ if(editingSchedule!==null)return scheduleEditor();
+ return '<main class="content"><div class="space"><div><p class="eyebrow">Automation</p><h1>Work on a schedule.</h1><p class="lede">Run an agent at set times. Tools that ask first still wait for your approval.</p></div>'+
+ button("＋ New schedule","create-schedule","primary",state.agents.some(a=>a.enabled)?"":"disabled")+'</div>'+
+ (schedules.length?schedules.map(s=>'<section class="panel section" data-schedule="'+s.id+'"><div class="space"><div><h3>'+esc(s.name)+'</h3><p class="hint">'+esc(timing(s))+' · '+esc((state.agents.find(a=>a.id===s.agent_id)||{}).name||"Agent")+'<br>'+(s.enabled?"Next run "+esc(when(s.next_due_at)):"Paused")+'</p></div>'+
+  '<div class="actions">'+button("Run now","run-schedule","small",'data-id="'+s.id+'"')+button(s.enabled?"Pause":"Resume","toggle-schedule","small",'data-id="'+s.id+'"')+button("Edit","edit-schedule","small",'data-id="'+s.id+'"')+'</div></div>'+
+  (s.jobs.length?s.jobs.slice(0,5).map(jobRow).join(""):'<p class="hint">No runs yet.</p>')+'</section>').join(""):
+ '<div class="empty"><div class="big">◷</div><h2>No schedules yet</h2><p class="lede">'+(state.agents.some(a=>a.enabled)?"Try a weekday morning summary of your workspace files.":"Create an active agent first.")+'</p></div>')+'</main>';
+}
+function scheduleEditor(){
+ const s=schedules.find(x=>x.id===editingSchedule)||{name:"",prompt:"",every_minutes:null,at_time:"08:00",days:[0,1,2,3,4],timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||"UTC",enabled:true};
+ const interval=!!s.every_minutes, unit=s.every_minutes%1440===0?1440:s.every_minutes%60===0?60:1;
+ return '<main class="content form-width"><div class="space"><div><p class="eyebrow">Automation</p><h1>'+(s.id?"Edit schedule":"New schedule")+'</h1></div>'+button("Cancel","cancel-edit","small")+'</div>'+
+ '<form id="schedule-form" class="panel"><div class="field"><label for="s-name">Name</label><input id="s-name" name="name" required minlength="2" maxlength="80" value="'+esc(s.name)+'" placeholder="Morning summary"></div>'+
+ '<div class="field"><label for="s-agent">Agent</label><select id="s-agent" name="agent_id">'+state.agents.filter(a=>a.enabled||a.id===s.agent_id).map(a=>'<option value="'+a.id+'" '+(a.id===s.agent_id?"selected":"")+'>'+esc(a.name)+(a.enabled?"":" (paused)")+'</option>').join("")+'</select></div>'+
+ '<div class="field"><label for="s-prompt">What should it do?</label><textarea id="s-prompt" name="prompt" required maxlength="20000" rows="5">'+esc(s.prompt)+'</textarea></div>'+
+ '<div class="field"><label for="s-kind">Repeat</label><select id="s-kind" name="kind"><option value="days">At a set time</option><option value="interval" '+(interval?"selected":"")+'>At an interval</option></select></div>'+
+ '<div data-kind="days" '+(interval?"hidden":"")+'><fieldset class="field tools"><legend>Days</legend><div class="actions">'+DAYS.map((d,i)=>'<label class="checklabel"><input type="checkbox" data-day="'+i+'" '+(s.days.includes(i)?"checked":"")+'> '+d+'</label>').join("")+'</div></fieldset>'+
+ '<div class="field"><label for="s-time">Time</label><input id="s-time" type="time" name="at_time" value="'+esc(s.at_time||"08:00")+'"></div><div class="field"><label for="s-zone">Time zone</label><input id="s-zone" name="timezone" maxlength="64" value="'+esc(s.timezone)+'"></div></div>'+
+ '<div data-kind="interval" '+(interval?"":"hidden")+'><div class="field"><label for="s-every">Every (15 minutes to 7 days)</label><div class="inline"><input id="s-every" type="number" min="1" name="every" value="'+(interval?s.every_minutes/unit:1)+'"><select name="unit" aria-label="Unit">'+
+ [[1,"minutes"],[60,"hours"],[1440,"days"]].map(([v,l])=>'<option value="'+v+'" '+(v===(interval?unit:60)?"selected":"")+'>'+l+'</option>').join("")+'</select></div></div></div>'+
+ '<p class="hint">Each run is its own conversation. The newest 50 are kept; older ones are deleted unless you replied in them. If the server was off, one catch-up run starts when it returns.</p>'+
+ '<label class="checklabel"><input type="checkbox" name="enabled" '+(s.enabled?"checked":"")+'> Active</label>'+
+ '<div class="actions"><button class="button primary" type="submit">Save schedule</button>'+(s.id?button("Delete","delete-schedule","danger",'type="button" data-id="'+s.id+'"'):"")+'</div></form></main>';
+}
+async function loadSchedules(){schedules=await api("/api/schedules");if(screen==="schedules"&&editingSchedule===null)render();watchSchedules();}
+function watchSchedules(){
+ clearTimeout(scheduleTimer);
+ if(screen==="schedules"&&state.user)scheduleTimer=setTimeout(()=>{if(screen==="schedules")loadSchedules().catch(()=>watchSchedules());},5000);
+}
 function usersScreen(){
  if(!admin()){screen="home";return homeScreen();}
  return '<main class="content"><div class="space"><div><p class="eyebrow">Access management</p><h1>Your team, your rules.</h1><p class="lede">Individual accounts and revocable sessions. Administrators can manage users, but the owner account remains protected.</p></div></div>'+
@@ -228,7 +272,7 @@ async function startAgent(id){
 }
 document.addEventListener("click",async event=>{
  const screenEl=event.target.closest("[data-screen]");
- if(screenEl){screen=screenEl.dataset.screen;editId=null;editingProvider=null;if(screen==="chat"){chatData=null;chatId=null;}if(screen==="files"){try{files=await api("/api/files")}catch(e){toast(e.message,true)}}if(screen==="settings"&&admin()){try{audits=await api("/api/audit")}catch(e){toast(e.message,true)}}render();return;}
+ if(screenEl){screen=screenEl.dataset.screen;editId=null;editingProvider=null;editingSchedule=null;if(screen==="schedules"){render();loadSchedules().catch(e=>toast(e.message,true));return;}if(screen==="chat"){chatData=null;chatId=null;}if(screen==="files"){try{files=await api("/api/files")}catch(e){toast(e.message,true)}}if(screen==="settings"&&admin()){try{audits=await api("/api/audit")}catch(e){toast(e.message,true)}}render();return;}
  const chatEl=event.target.closest("[data-chat]");
  if(chatEl){try{await enterChat(Number(chatEl.dataset.chat))}catch(e){toast(e.message,true)}return;}
  const btn=event.target.closest("[data-action]");
@@ -250,7 +294,12 @@ document.addEventListener("click",async event=>{
    case "edit-agent":editId=id;discovered=[];render();break;
    case "add-provider":editingProvider=0;render();break;
    case "edit-provider":editingProvider=id;render();break;
-   case "cancel-edit":editId=null;editingProvider=null;render();break;
+   case "cancel-edit":editingSchedule=null;editId=null;editingProvider=null;render();break;
+   case "create-schedule":editingSchedule=0;render();break;
+   case "edit-schedule":editingSchedule=id;render();break;
+   case "run-schedule":await api("/api/schedules/"+id+"/run",{method:"POST"});toast("Run queued");await loadSchedules();break;
+   case "toggle-schedule":{const s=schedules.find(x=>x.id===id);await api("/api/schedules/"+id,{method:"PUT",body:JSON.stringify({...s,enabled:!s.enabled})});await loadSchedules();break;}
+   case "delete-schedule":if(confirm("Delete this schedule and its run history? Conversations you replied in are kept.")){await api("/api/schedules/"+id,{method:"DELETE"});editingSchedule=null;await loadSchedules();}break;
    case "test-provider":{const data=await api("/api/providers/"+id+"/models");discovered=data.models;toast("Connected. Found "+discovered.length+" models.");render();break;}
    case "discover-agent":{const id=Number($("#agent-provider").value);const data=await api("/api/providers/"+id+"/models");discovered=data.models;const dl=$("#model-options");dl.innerHTML=discovered.map(m=>'<option value="'+esc(m)+'"></option>').join("");toast("Found "+discovered.length+" models.");break;}
    case "delete-agent":if(confirm("Delete this unused agent?")){await api("/api/agents/"+id,{method:"DELETE"});editId=null;await refresh()}break;
@@ -277,6 +326,14 @@ document.addEventListener("submit",async event=>{
    if(!payload.api_key && editingProvider)delete payload.api_key;
    await api(editingProvider?"/api/providers/"+editingProvider:"/api/providers",{method:editingProvider?"PUT":"POST",body:JSON.stringify(payload)});
    editingProvider=null;await refresh();toast("Model connection saved");
+  }else if(form.id==="schedule-form"){
+   const interval=body.kind==="interval";
+   const payload={name:body.name,agent_id:Number(body.agent_id),prompt:body.prompt,enabled:form.elements.enabled.checked,timezone:body.timezone.trim()||"UTC",
+    every_minutes:interval?Number(body.every)*Number(body.unit):null,at_time:interval?"":body.at_time,days:interval?[]:[...form.querySelectorAll("[data-day]:checked")].map(x=>Number(x.dataset.day))};
+   if(interval&&(payload.every_minutes<15||payload.every_minutes>10080))throw Error("Choose an interval from 15 minutes to 7 days");
+   if(!interval&&!(payload.at_time&&payload.days.length))throw Error("Choose a time and at least one day");
+   await api(editingSchedule?"/api/schedules/"+editingSchedule:"/api/schedules",{method:editingSchedule?"PUT":"POST",body:JSON.stringify(payload)});
+   editingSchedule=null;await loadSchedules();toast("Schedule saved");
   }else if(form.id==="message-form"){
    const value=body.content.trim(),id=chatId;
    if(!value||busy())return;
@@ -297,6 +354,7 @@ document.addEventListener("submit",async event=>{
 document.addEventListener("change",async event=>{
  const el=event.target;
  try{
+  if(el.id==="s-kind")document.querySelectorAll("[data-kind]").forEach(x=>x.hidden=x.dataset.kind!==el.value);
   if(el.id==="chat-picker"&&el.value)await enterChat(Number(el.value));
   if(el.id==="file-upload"){
    for(const f of el.files){
