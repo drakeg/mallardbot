@@ -73,3 +73,6 @@ docker compose up -d
 ```
 
 Every file is checked before anything is written. Backups move between SQLite and PostgreSQL. Active schedules resume in the restored copy, so pause them if the original is still running.
+
+### PostgreSQL major upgrades
+The bundled PostgreSQL 17 deployment uses the existing /var/lib/postgresql/data volume layout. Do not change the major image tag in place. PostgreSQL 18 and later change the default data layout. Back up and verify restoration, then test a logical dump/restore or pg_upgrade on a separate volume before switching production. Retain the old volume for rollback. Renovate major updates for PostgreSQL are disabled; minor and patch updates remain eligible.
