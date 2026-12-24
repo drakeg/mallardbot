@@ -47,3 +47,8 @@ Acceptance: SMB can install, create users, connect private models, and complete 
 ### Private agent memory increment
 - [x] Per-user, per-agent persistent memory with edit and clear controls.
 - [x] Include saved context in model requests; no automatic memory capture.
+
+### Flock identity increment
+- [x] Original duck avatars, persistent selection, dashboard and chat integration.
+- [x] Idle and response animations with reduced-motion support.
+- [ ] Expanded expressions, accessories, theme controls and activity dashboard.

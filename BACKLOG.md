@@ -24,3 +24,5 @@
 | P3 | SMB commercialization | Workflow-specific templates, customer interviews, pricing pilot |
 
 Provider reliability increment: discovery diagnostics and model-list validation implemented; live tool calling and broader compatibility remain open.
+
+- Flock: richer state-specific expressions, customizable colors and accessories, optional animation toggle, light theme and live activity overview.

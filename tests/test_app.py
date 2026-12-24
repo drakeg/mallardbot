@@ -146,3 +146,15 @@ def test_07_private_agent_memory():
     assert post(client, url, {"content": ""}, method="PUT").status_code == 200
     assert client.get(url).json() == {"content": ""}
     model.shutdown()
+
+
+def test_08_flock_avatar():
+    agent = client.get("/api/agents").json()[0]
+    assert agent["avatar"] == "mallard"
+    url = f"/api/agents/{agent['id']}"
+    assert post(client, url, {**agent, "avatar": "developer"}, method="PUT").json()["avatar"] == "developer"
+    assert client.get("/api/agents").json()[0]["avatar"] == "developer"
+    assert post(client, url, {**agent, "avatar": "../invalid"}, method="PUT").status_code == 422
+    agent.pop("avatar")
+    assert post(client, url, agent, method="PUT").json()["avatar"] == "developer"
+    assert client.get("/static/ducks/developer.svg").status_code == 200
