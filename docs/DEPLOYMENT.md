@@ -74,5 +74,15 @@ docker compose up -d
 
 Every file is checked before anything is written. Backups move between SQLite and PostgreSQL. Active schedules resume in the restored copy, so pause them if the original is still running.
 
-### PostgreSQL major upgrades
-The bundled PostgreSQL 17 deployment uses the existing /var/lib/postgresql/data volume layout. Do not change the major image tag in place. PostgreSQL 18 and later change the default data layout. Back up and verify restoration, then test a logical dump/restore or pg_upgrade on a separate volume before switching production. Retain the old volume for rollback. Renovate major updates for PostgreSQL are disabled; minor and patch updates remain eligible.
+### PostgreSQL 17 to 19 migration
+
+Fresh deployments use PostgreSQL 19 and a new postgres19-data volume mounted at /var/lib/postgresql. Existing PostgreSQL 17 installations MUST migrate before starting the new application. Never delete the original volume.
+
+1. With the old release and its original compose files, stop the application service (not postgres).
+2. Run `docker compose -f compose.yaml -f deploy/compose.postgres.yaml exec -T postgres pg_dump -U mallardbot -Fc mallardbot > mallardbot-pg17.dump`. Protect this backup as sensitive data.
+3. Stop the old stack without -v. Keep the original application data volume and encryption key.
+4. Update the checkout. Start only postgres with the new compose files and the same POSTGRES_PASSWORD. Wait for healthy status.
+5. Restore into the fresh database: `docker compose -f compose.yaml -f deploy/compose.postgres.yaml exec -T postgres pg_restore --exit-on-error --single-transaction -U mallardbot -d mallardbot < mallardbot-pg17.dump`.
+6. Start the application and verify login, agents, chats, files and schedules. Keep the old volume and dump until acceptance. For rollback before accepting new writes, stop the new stack and restart the old release with its original volume. Writes made after cutover require a separate reconciliation plan.
+
+Never run this procedure against an already populated target. External PostgreSQL installations require their administrator's migration procedure. Future major updates require a tested migration; minor and patch updates remain enabled.
