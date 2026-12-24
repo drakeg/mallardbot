@@ -24,6 +24,7 @@ def saved(tmp_path_factory):
     chat = owner.chat(agent); owner.send(chat, "Hello ünïcode")
     owner.call("PUT", "/api/files", json={"path": "notes/a b.txt", "content": "duck"})
     owner.call("POST", "/api/schedules", 201, json={"name": "Daily", "agent_id": agent, "prompt": "Hi", "at_time": "08:00", "days": [0], "timezone": "America/New_York"})
+    owner.call("POST", "/api/connectors", 201, json={"name": "Hook", "kind": "slack", "url": "https://hooks.example.test/x"})
     file = tmp_path_factory.mktemp("out") / "backup.tar.gz"
     backup(data, server.database, "create", file)
     yield type("Saved", (), dict(file=file, model=model, agent=agent, chat=chat, data=data, url=server.database, server=server))
@@ -46,6 +47,7 @@ def test_restore_gives_a_working_installation(saved, tmp_path):
         assert owner.read(saved.chat)["messages"][0]["content"] == "Hello ünïcode"
         assert owner.http.get("/api/files/content", params={"path": "notes/a b.txt"}).text == "duck"
         assert owner.call("GET", "/api/schedules")[0]["name"] == "Daily"
+        assert owner.call("GET", "/api/connectors")[0]["config"]["host"] == "hooks.example.test"
         chat = owner.chat(saved.agent); assert chat > saved.chat
         assert owner.send(chat, "Again")[-1]["status"] == "completed"
         assert saved.model.seen[-1]["auth"] == "Bearer sk-secret"  # The key still opens stored secrets.

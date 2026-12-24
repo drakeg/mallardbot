@@ -9,9 +9,10 @@ import httpx
 from pydantic import ValidationError
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
-from .db import SessionLocal, Agent, AgentTool, Audit, Chat, Message, Provider, Run, ToolCall, User
+from . import connectors
+from .db import SessionLocal, Agent, AgentHandoff, AgentTool, Audit, Chat, Message, Provider, Run, ToolCall, User
 from .security import decrypt
-from .tools import MAX_RESULT_CHARS, REGISTRY, ToolError
+from .tools import HAND_OFF, MAX_RESULT_CHARS, REGISTRY, ToolError
 
 MAX_STEPS = 8
 MAX_ACTIVE_RUNS = 4
@@ -139,7 +140,7 @@ async def _guard(handle):
     if status != "awaiting_approval":
         with SessionLocal() as db:
             if handle.text:
-                db.add(Message(chat_id=handle.chat_id, role="assistant", content=handle.text))
+                db.add(Message(chat_id=handle.chat_id, role="assistant", content=handle.text, agent_name=_agent_name(db, handle)))
             _close(db, handle.run_id, status, error, retry)
             db.commit()
     handle.emit("end", status=status, error=error)
@@ -155,16 +156,48 @@ def _load(handle):
             raise RunError(f"Stopped after {MAX_STEPS} steps. Send another message to continue.")
         run.steps += 1
         granted = _granted(db, agent.id)
-        body = {"model": agent.model, "messages": _context(db, chat.id, agent.instructions, bool(granted)),
+        instructions = agent.instructions
+        if db.scalar(select(ToolCall.id).where(ToolCall.run_id == run.id, ToolCall.tool == HAND_OFF.name, ToolCall.status == "done").limit(1)):
+            instructions += f"\n\nYou are {agent.name}. Another agent handed you this conversation. Do the task in its latest {HAND_OFF.name} call, within what the user asked for."
+        body = {"model": agent.model, "messages": _context(db, chat.id, instructions, bool(granted)),
                 "temperature": agent.temperature, "stream": True}
         if granted:
-            body["tools"] = [REGISTRY[name].schema() for name in granted]
+            body["tools"] = [tool.schema(choices) for tool, choices in granted.values()]
         headers = {"Authorization": f"Bearer {decrypt(provider.encrypted_key)}"} if provider.encrypted_key else {}
         db.commit()
         return provider.base_url + "/chat/completions", headers, body
 
 def _granted(db, agent_id):
-    return sorted(t for t in db.scalars(select(AgentTool.tool).where(AgentTool.agent_id == agent_id)) if t in REGISTRY)
+    """Usable tools as {name: (tool, allowed values of its first argument)}."""
+    result = {t: (REGISTRY[t], ()) for t in sorted(db.scalars(select(AgentTool.tool).where(AgentTool.agent_id == agent_id))) if t in REGISTRY}
+    if "send_message" in result:
+        available = connectors.names(db)
+        if available: result["send_message"] = (REGISTRY["send_message"], available)
+        else: del result["send_message"]
+    targets = handoff_targets(db, agent_id)
+    if targets: result[HAND_OFF.name] = (HAND_OFF, list(targets))
+    return result
+
+def handoff_targets(db, agent_id):
+    """{name: agent id} of enabled agents this one may hand off to."""
+    rows = db.scalars(select(Agent).join(AgentHandoff, AgentHandoff.target_id == Agent.id).join(Provider, Provider.id == Agent.provider_id)
+        .where(AgentHandoff.agent_id == agent_id, Agent.id != agent_id, Agent.enabled == True, Provider.enabled == True).order_by(Agent.id)).all()
+    repeated = {a.name for a in rows if sum(b.name == a.name for b in rows) > 1}
+    return {f"{a.name} (#{a.id})" if a.name in repeated else a.name: a.id for a in rows}
+
+def _agent_name(db, handle):
+    chat = db.get(Chat, handle.chat_id)
+    return db.get(Agent, chat.agent_id).name if chat else ""
+
+def _hand_off(handle, args):
+    with SessionLocal() as db:
+        chat = db.get(Chat, handle.chat_id)
+        source, target = chat.agent_id, handoff_targets(db, chat.agent_id).get(args.agent)
+        if not target: raise ToolError("That agent is not available for handoff")
+        chat.agent_id = target
+        db.add(Audit(actor_id=handle.user_id, action="agent.handoff", details=f"from={source} to={target} chat={chat.id}"))
+        db.commit()
+    return f"Handed off to {args.agent}"
 
 def call_ref(call_id):
     return f"call{call_id:05d}"  # Nine alphanumerics: the strictest format among common servers.
@@ -271,23 +304,27 @@ def _save_step(handle, calls):
     """Store the assistant message and its calls. Returns True if any call needs the user."""
     waiting = False
     with SessionLocal() as db:
-        message = Message(chat_id=handle.chat_id, role="assistant", content=handle.text)
+        message = Message(chat_id=handle.chat_id, role="assistant", content=handle.text, agent_name=_agent_name(db, handle))
         db.add(message)
         db.flush()
         granted = _granted(db, db.get(Chat, handle.chat_id).agent_id)
         for item in calls:
             call = ToolCall(run_id=handle.run_id, chat_id=handle.chat_id, message_id=message.id, tool=item["name"] or "unknown", arguments="{}")
-            tool = REGISTRY.get(item["name"])
+            tool, choices = granted.get(item["name"], (None, ()))
             try:
                 arguments = json.loads(item["args"] or "{}")
                 if not isinstance(arguments, dict): raise ValueError
                 call.arguments = json.dumps(arguments)
             except ValueError:
                 arguments = None
-            if not tool or tool.name not in granted:
+            if not tool:
                 call.status, call.result = "denied", "This tool is not granted to this agent."
             elif arguments is None or not _valid(tool, arguments):
                 call.status, call.result = "error", "Invalid arguments for this tool."
+            elif choices and next(iter(_valid(tool, arguments).model_dump().values())) not in choices:
+                call.status, call.result = "error", f"Choose one of: {', '.join(choices)}"
+            elif tool is HAND_OFF and len(calls) > 1:
+                call.status, call.result = "error", "Call hand_off by itself, after other tools have finished."
             else:
                 call.status = "pending" if tool.needs_approval else "approved"
                 waiting = waiting or tool.needs_approval
@@ -310,16 +347,15 @@ async def _run_approved(handle):
             call = db.scalar(select(ToolCall).where(ToolCall.run_id == handle.run_id, ToolCall.status == "approved").order_by(ToolCall.id))
             if not call:
                 return
-            tool = REGISTRY.get(call.tool)
-            args = _valid(tool, json.loads(call.arguments)) if tool else None
             # Re-check: an administrator may have revoked the grant while approval was pending.
-            allowed = args is not None and call.tool in _granted(db, db.get(Chat, handle.chat_id).agent_id)
+            tool = _granted(db, db.get(Chat, handle.chat_id).agent_id).get(call.tool, (None,))[0]
+            args = _valid(tool, json.loads(call.arguments)) if tool else None
             call.status = "executing"
             db.commit()
         status, result = "denied", "This tool is no longer granted to this agent."
-        if allowed:
+        if args is not None:
             try:
-                status, result = "done", await tool.run(handle.user_id, args)
+                status, result = "done", _hand_off(handle, args) if tool is HAND_OFF else await tool.run(handle.user_id, args)
             except ToolError as exc:
                 status, result = "error", str(exc)
             except Exception as exc:

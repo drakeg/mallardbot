@@ -11,7 +11,7 @@ Your agents. Your models. Your control.
 
 **MallardBot** is an independently developed, self-hosted AI agent workspace for people and small teams who want to use their **own models**. Connect any OpenAI-compatible endpoint, including Ollama, LM Studio, vLLM, llama.cpp, or a private inference gateway. Configure private LAN HTTP endpoints (RFC1918) or authenticated HTTPS servers without changing application code.
 
-## What works (v0.3.0 candidate)
+## What works (v0.4.0 candidate)
 
 - Browser-first workspace with configurable branding and responsive design
 - First-run owner setup; no preset admin credentials or setup token
@@ -24,11 +24,13 @@ Your agents. Your models. Your control.
 - Agent tools, off by default: current time, list/read/write workspace files, fetch public web pages
 - Per-call approval for file writes and web requests, recorded in the audit log
 - Schedules: run an agent at set times or intervals, with retries, catch-up after downtime and a run history
+- Handoffs: an agent can pass a conversation to other agents an administrator chose
+- Notifications for failed runs and pending approvals, in the app and through Slack, Discord, email or a webhook
 - Private text-file workspace for each user, and a mobile conversation picker
 - Docker Compose local server, health check, SQLite or PostgreSQL storage, automatic database upgrades, and one-file backup and restore
 - API, tool-security and browser tests in GitHub Actions and documentation
 
-This is a **chat-based agent workspace**, not an autonomous computer-use bot. Connectors, agent-to-agent handoffs and desktop/mobile clients are planned, not shipped.
+This is a **chat-based agent workspace**, not an autonomous computer-use bot. Inbound connectors, MCP and desktop/mobile clients are planned, not shipped.
 
 ## Quick start
 
@@ -58,12 +60,25 @@ Edit an agent to grant tools. An agent with no grants cannot use any, and the mo
 | Tool | Runs |
 |---|---|
 | Current time, list files, read files | Automatically, once granted |
-| Write files, fetch web pages | Only after the chat's user approves that exact call |
+| Write files, fetch web pages, send messages | Only after the chat's user approves that exact call |
 
 - Files live in `/data/workspaces/<user id>`: UTF-8 text only, 1 MB per file, 50 MB and 500 files per user. They are not encrypted at rest.
 - URL fetching reaches public addresses on ports 80 and 443 only. Private, loopback and cloud-metadata addresses are blocked, and a redirect to another site needs a new approval. It connects directly and does not use an outbound proxy.
 - Granting both file reading and web fetching lets a model put file contents in a URL. Check the full address before approving.
 - A turn stops after 8 model steps. After a server restart, unfinished responses are marked interrupted and pending approvals remain.
+
+## Handoffs
+
+Edit an agent and tick the agents it **can hand off to**. It can then pass a conversation on, with a task and context, without asking first. The receiving agent sees the conversation and uses its own model, instructions and tools, so the conversation goes to that agent's model server. It stays with that agent until it is handed on. Messages show which agent wrote them, and handoffs are in the audit log.
+
+## Connectors and notifications
+
+Administrators add connectors under **Settings**: Slack or Discord webhook URLs, an SMTP mail server, or your own webhook. URLs and passwords are encrypted and never shown again.
+
+- **Notifications:** failed scheduled runs and runs waiting for approval always appear under **Notifications**. Each user can also send theirs to one connector. Failed sends are retried twice.
+- **Agent messages:** grant **Send messages** to an agent. It can only choose a connector by name, never an address, and you approve each message.
+- **Webhook format:** JSON with `subject`, `text` and `link`. With a signing secret, `X-MallardBot-Signature` is `sha256=` plus the HMAC-SHA256 of the body.
+- Plain HTTP webhooks work only on your local network. Links in notifications need `MALLARDBOT_PUBLIC_URL`.
 
 ## Schedules
 

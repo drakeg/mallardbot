@@ -167,7 +167,7 @@ async def fetch_url(url: str) -> str:
                     raise ToolError(f"Redirected to a different site: {url[:500]}. Request that URL separately if needed.")
                 async with httpx.AsyncClient(timeout=FETCH_TIMEOUT, trust_env=False, follow_redirects=False) as client:
                     request = client.build_request("GET", parsed.copy_with(host=ip),
-                        headers={"Host": parsed.netloc.decode("ascii"), "User-Agent": "MallardBot/0.2", "Accept": "text/*, application/json"},
+                        headers={"Host": parsed.netloc.decode("ascii"), "User-Agent": "MallardBot/0.4", "Accept": "text/*, application/json"},
                         extensions={"sni_hostname": parsed.raw_host.decode("ascii")})
                     response = await client.send(request, stream=True)
                     try:
@@ -206,6 +206,18 @@ class WriteArgs(PathArgs):
 class UrlArgs(Args):
     url: str = Field(min_length=8, max_length=2000, description="Full public http(s) URL")
 
+class HandoffArgs(Args):
+    agent: str = Field(max_length=100, description="Name of the agent to hand the conversation to")
+    task: str = Field(min_length=1, max_length=8000, description="What that agent should do")
+    context: str = Field(default="", max_length=8000, description="Findings and constraints it needs to know")
+class SendArgs(Args):
+    connector: str = Field(max_length=80, description="Which configured destination to use")
+    subject: str = Field(min_length=1, max_length=200, description="Short subject line")
+    text: str = Field(min_length=1, max_length=8000, description="Message text")
+
+async def _send(user_id, args):
+    from .connectors import send_by_name
+    return await send_by_name(args.connector, args.subject, args.text)
 async def _time(user_id, args):
     return datetime.now(timezone.utc).strftime("%A %Y-%m-%d %H:%M UTC")
 async def _list(user_id, args):
@@ -224,12 +236,17 @@ class Tool:
     description: str
     args: type[Args]
     needs_approval: bool
-    run: Callable[[int, Args], Awaitable[str]]
+    run: Callable[[int, Args], Awaitable[str]] | None
 
-    def schema(self):
+    def schema(self, choices=()):
+        """choices lists the allowed values of the first argument, for tools that pick a destination."""
         params = self.args.model_json_schema()
+        if choices: next(iter(params["properties"].values()))["enum"] = list(choices)
         return {"type": "function", "function": {"name": self.name, "description": self.description,
             "parameters": {"type": "object", "properties": params.get("properties", {}), "required": params.get("required", [])}}}
+
+# Not a checkbox: it exists for an agent once an administrator picks its handoff targets. The runner carries it out.
+HAND_OFF = Tool("hand_off", "Hand off to another agent", "Pass this conversation to a more suitable agent, which then answers the user. Call it alone, with no other tool.", HandoffArgs, False, None)
 
 REGISTRY = {t.name: t for t in (
     Tool("current_time", "Current time", "Get the current date and time in UTC.", NoArgs, False, _time),
@@ -237,4 +254,5 @@ REGISTRY = {t.name: t for t in (
     Tool("read_file", "Read workspace files", "Read a text file from the user's workspace.", PathArgs, False, _read),
     Tool("write_file", "Write workspace files", "Create or replace a text file in the user's workspace. The user must approve.", WriteArgs, True, _write),
     Tool("fetch_url", "Fetch web pages", "Fetch a public web page as text. The user must approve.", UrlArgs, True, _fetch),
+    Tool("send_message", "Send messages", "Send a message to a destination the administrator configured. The user must approve.", SendArgs, True, _send),
 )}

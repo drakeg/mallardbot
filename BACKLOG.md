@@ -14,9 +14,11 @@
 | P1 | Provider health tests | Detect schema quirks, model list fallback, retry and timeout UX |
 | Done | Mobile UX | Conversation picker, responsive settings and touch targets |
 | Done | Scheduling | Persistent queue, retries, crash recovery, run history |
-| P1 | Schedule notifications | Tell the user when a run fails or needs approval |
+| Done | Schedule notifications | Tell the user when a run fails or needs approval |
 | P2 | Password recovery | Owner can reset an account from the server |
-| P2 | Multi-agent channels | Shared work items, provenance, handoffs |
-| P2 | Connectors | MCP, email, Telegram, Discord and webhooks |
+| Done | Agent handoffs | Admin-chosen targets, provenance and audit |
+| P2 | Multi-agent channels | Shared work items across conversations |
+| Done | Outbound connectors | Webhook, Slack, Discord and email, with approval |
+| P2 | Inbound connectors | MCP, Telegram and Discord bots, webhook triggers |
 | P2 | Distribution | Signed desktop wrapper and installable PWA |
 | P3 | SMB commercialization | Workflow-specific templates, customer interviews, pricing pilot |

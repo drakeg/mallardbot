@@ -10,7 +10,7 @@ from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
-from . import runner
+from . import notify, runner
 from .db import SessionLocal, Audit, Chat, Message, Run, Schedule, ScheduleJob, User, now
 
 POLL_SECONDS = float(os.getenv("MALLARDBOT_SCHEDULER_POLL", "5"))
@@ -45,7 +45,12 @@ def newest_run(db, chat_id):
 def finish(db, job, status, error=""):
     job.status, job.error, job.finished_at = status, error, now()
     db.flush()
+    if status == "error": tell(db, job, "failed")
     prune(db, job.schedule_id)
+
+def tell(db, job, what):
+    schedule = db.get(Schedule, job.schedule_id)
+    notify.add(db, schedule.user_id, f"schedule.{what}", f"{schedule.name}: " + {"failed": "the run failed", "waiting": "needs your approval"}[what], job.chat_id)
 
 def remove_conversation(db, chat_id):
     """Delete a scheduled conversation, unless the user carried it on. Then it moves to their normal list."""
@@ -89,7 +94,9 @@ def reconcile(db, at):
         else:
             job.run_id = run.id  # The user may have retried by hand.
             if run.status in ("running", "awaiting_approval"):
-                job.status = "running" if run.status == "running" else "waiting"
+                status = "running" if run.status == "running" else "waiting"
+                if status == "waiting" and job.status != "waiting": tell(db, job, "waiting")
+                job.status = status
             elif run.status in ("completed", "cancelled"):
                 finish(db, job, run.status)
             elif run.retryable and job.attempts < MAX_ATTEMPTS:
@@ -156,6 +163,15 @@ async def loop():
             tick()
         except Exception as exc:
             print(f"scheduler tick failed: {type(exc).__name__}", flush=True)
+        await asyncio.sleep(POLL_SECONDS)
+
+async def deliver_loop():
+    """Separate from the queue, so a slow mail server cannot delay schedules."""
+    while True:
+        try:
+            await notify.deliver()
+        except Exception as exc:
+            print(f"notification delivery failed: {type(exc).__name__}", flush=True)
         await asyncio.sleep(POLL_SECONDS)
 
 def cancel_queued(db, schedule_id, reason):
