@@ -11,7 +11,7 @@ Your agents. Your models. Your control.
 
 **MallardBot** is an independently developed, self-hosted AI agent workspace for people and small teams who want to use their **own models**. Connect any OpenAI-compatible endpoint, including Ollama, LM Studio, vLLM, llama.cpp, or a private inference gateway. Configure private LAN HTTP endpoints (RFC1918) or authenticated HTTPS servers without changing application code.
 
-## Working MVP (v0.1.0)
+## What works (v0.2.0 candidate)
 
 - Browser-first workspace with configurable branding and responsive design
 - First-run owner setup; no preset admin credentials or setup token
@@ -20,10 +20,14 @@ Your agents. Your models. Your control.
 - Provider configuration and model discovery from the web admin GUI
 - Configurable multi-agent profiles with independently selected providers and models
 - Persistent private conversations with per-chat ownership checks and model request routing
+- Streaming responses with stop, retry and regenerate; a response keeps running if you close the tab
+- Agent tools, off by default: current time, list/read/write workspace files, fetch public web pages
+- Per-call approval for file writes and web requests, recorded in the audit log
+- Private text-file workspace for each user, and a mobile conversation picker
 - Docker Compose local server, health check, SQLite storage and optional PostgreSQL through `DATABASE_URL`
-- API regression tests, GitHub Actions and documentation
+- API, tool-security and browser tests in GitHub Actions and documentation
 
-This is a **chat-based agent workspace MVP**, not yet an autonomous computer-use bot. Tool calling, scheduled jobs, connectors, desktop/mobile clients, and streaming are planned, not shipped.
+This is a **chat-based agent workspace**, not an autonomous computer-use bot. Scheduled jobs, connectors and desktop/mobile clients are planned, not shipped.
 
 ## Quick start
 
@@ -46,24 +50,41 @@ uvicorn app.main:app --host 127.0.0.1 --port 8098
 
 Open the web app and complete first-run owner creation. Set up a model provider, discover your models, create an agent, and start a conversation.
 
+## Agent tools
+
+Edit an agent to grant tools. An agent with no grants cannot use any, and the model must support tool calling.
+
+| Tool | Runs |
+|---|---|
+| Current time, list files, read files | Automatically, once granted |
+| Write files, fetch web pages | Only after the chat's user approves that exact call |
+
+- Files live in `/data/workspaces/<user id>`: UTF-8 text only, 1 MB per file, 50 MB and 500 files per user. They are not encrypted at rest.
+- URL fetching reaches public addresses on ports 80 and 443 only. Private, loopback and cloud-metadata addresses are blocked, and a redirect to another site needs a new approval. It connects directly and does not use an outbound proxy.
+- Granting both file reading and web fetching lets a model put file contents in a URL. Check the full address before approving.
+- A turn stops after 8 model steps. After a server restart, unfinished responses are marked interrupted and pending approvals remain.
+
 ## Security and deployment
 
 The first owner claim is atomic for SQLite. Claim the server on a **private or local network** before opening it more broadly. The Docker Compose default binds **127.0.0.1**, never all interfaces. For LAN tests set `MALLARDBOT_BIND=0.0.0.0` and protect the network. Do not expose plain HTTP to the internet. Behind an HTTPS proxy set `MALLARDBOT_SECURE_COOKIE=1`.
 
 Provider URLs are administrator-configurable and must use HTTPS unless on a permitted loopback address, RFC1918 private network, Docker host alias, or `.local` hostname. LAN HTTP is not encrypted; restrict those networks to trusted operators. Provider credentials are encrypted with a key stored at `/data/encryption.key`, which **must** be backed up with the database. Never commit the data directory. Model servers must enforce their own network access. For remote model endpoints, use an HTTPS reverse proxy and authentication.
 
-`DATABASE_URL` is an *infrastructure bootstrap* setting (default SQLite). PostgreSQL connection strings using `postgresql+psycopg://` are supported by SQLAlchemy, but production migration and concurrency validation are still pending. Avoid multiple app instances until migration strategy is released.
+`DATABASE_URL` is an *infrastructure bootstrap* setting (default SQLite). PostgreSQL connection strings using `postgresql+psycopg://` are supported by SQLAlchemy, but production migration and concurrency validation are still pending. Run a **single app process**: active responses are held in memory. Avoid multiple app instances until migration strategy is released.
 
 ## Tests
 
 ```bash
 python -m pytest -q
 node --check static/app.js
-python scripts/browser_smoke.py  # macOS + Chrome + local Ollama qwen3:4b
+python -m playwright install chromium
+python scripts/browser_smoke.py  # isolated app + scripted model server
+# Against a real model:
+MALLARDBOT_E2E_URL=http://127.0.0.1:11434/v1 MALLARDBOT_E2E_MODEL=qwen3:4b python scripts/browser_smoke.py
 docker compose build
 ```
 
-Back up database and encryption key as a pair; use an independent restore directory when testing recovery. Change your password under Settings; previous sessions are revoked. Users are created or disabled in Team by an owner or delegated administrator.
+Back up the whole data directory: database, encryption key and workspaces belong together; use an independent restore directory when testing recovery. Change your password under Settings; previous sessions are revoked. Users are created or disabled in Team by an owner or delegated administrator.
 
 ## Architecture and licensing
 

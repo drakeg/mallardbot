@@ -2,7 +2,8 @@
 const $ = (sel, root=document) => root.querySelector(sel);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
 let state = {claimed:true, user:null, agents:[], chats:[], branding:{site_name:"MallardBot",accent_color:"#5bd5bd"}};
-let providers=[], users=[], audits=[], screen="home", chatId=null, chatData=null, editId=null, editingProvider=null, loading=false, discovered=[], toastTimer;
+let tools=[], files=[], live=new Map(), pollTimer;
+let providers=[], users=[], audits=[], screen="home", chatId=null, chatData=null, editId=null, editingProvider=null, discovered=[], toastTimer;
 const admin = () => state.user && ["owner","admin"].includes(state.user.role);
 const brand = () => esc(state.branding.site_name);
 function toast(message,error=false) {
@@ -21,7 +22,7 @@ async function refresh() {
   state=await api("/api/state");
   document.documentElement.style.setProperty("--accent",state.branding.accent_color);
   if(state.user){
-    [providers,state.agents,state.chats]=await Promise.all([api("/api/providers"),api("/api/agents"),api("/api/chats")]);
+    [providers,state.agents,state.chats,tools]=await Promise.all([api("/api/providers"),api("/api/agents"),api("/api/chats"),api("/api/tools")]);
     if(admin())users=await api("/api/users");
   }
   render();
@@ -32,7 +33,7 @@ function render() {
   document.title=state.branding.site_name+" — Your AI workspace";
   if(!state.user){$("#root").innerHTML=authScreen();return;}
   $("#root").innerHTML='<div class="app"><aside class="rail">'+sidebar()+'</aside><div class="main">'+topbar()+
-    (screen==="chat"?chatScreen():screen==="agents"?agentsScreen():screen==="models"?modelsScreen():screen==="users"?usersScreen():screen==="settings"?settingsScreen():homeScreen())+
+    (screen==="chat"?chatScreen():screen==="agents"?agentsScreen():screen==="models"?modelsScreen():screen==="files"?filesScreen():screen==="users"?usersScreen():screen==="settings"?settingsScreen():homeScreen())+
     '<footer>Independent AI infrastructure · <a href="https://github.com/drakeg/mallardbot" target="_blank" rel="noopener">Open-source MIT</a> · Developed by Mad Mallard Solutions</footer></div></div>';
   if(screen==="chat") {const thread=$(".chat-thread"); if(thread)thread.scrollTop=thread.scrollHeight;}
 }
@@ -48,8 +49,9 @@ function authScreen() {
     '<p class="auth-caption">Your agents. Your models. Your control.</p></div></div>';
 }
 function sidebar() {
-  const navs=[["home","⌂","Workspace"],["chat","◫","Chat"],["agents","✣","Agents"],["models","◈","Models"]];
-  if(admin())navs.push(["users","♧","Team"],["settings","⚙","Settings"]);
+  const navs=[["home","⌂","Workspace"],["chat","◫","Chat"],["agents","✣","Agents"],["models","◈","Models"],["files","▤","Files"]];
+  if(admin())navs.push(["users","♧","Team"]);
+  navs.push(["settings","⚙","Settings"]);
   return '<div class="brand"><div class="brandmark">M</div>'+brand()+'</div><nav>'+
    navs.map(([id,s,label])=>'<button class="navbtn '+(screen===id?"active":"")+'" data-screen="'+id+'">'+icon(s)+label+'</button>').join("")+
    '</nav><small>Conversations</small><div class="chats">'+state.chats.map(c=>'<button class="chat-link '+(screen==="chat"&&chatId===c.id?"active":"")+'" data-chat="'+c.id+'">'+esc(c.title)+'</button>').join("")+'</div>'+
@@ -58,7 +60,10 @@ function sidebar() {
 }
 function topbar(){
   return '<header class="topbar"><div class="crumb">'+esc(screen==="home"?"Workspace":screen==="models"?"Model connections":screen==="users"?"Team access":screen==="settings"?"Administration":screen)+"</div>"+
-    '<div class="top-actions"><span class="chip"><span class="dot"></span> Self-hosted</span></div></header>';
+    '<div class="top-actions"><span class="chip"><span class="dot"></span> Self-hosted</span>'+
+    '<button class="button flat small mobile-only" data-action="logout">Sign out</button></div></header>'+
+    (state.chats.length?'<div class="mobile-only chat-picker"><select id="chat-picker" aria-label="Open a conversation"><option value="">Conversations…</option>'+
+      state.chats.map(c=>'<option value="'+c.id+'" '+(screen==="chat"&&chatId===c.id?"selected":"")+'>'+esc(c.title)+'</option>').join("")+'</select></div>':"");
 }
 function homeScreen(){
   return '<main class="content"><p class="eyebrow">Personal AI control center</p>'+
@@ -81,7 +86,7 @@ function agentsScreen(){
  '<div class="actions">'+(a.enabled?button("Chat","start-agent","primary small",'data-id="'+a.id+'"'):"")+(admin()?button("Edit","edit-agent","small",'data-id="'+a.id+'"'):"")+'</div></div>').join("")+'</div>':emptyBlock("Build your first agent","Connect your model endpoint first, then assign a model and custom instructions.",admin()?"models":"home","Open model settings"))+'</main>';
 }
 function agentEditor(){
- const a=state.agents.find(x=>x.id===editId)||{name:"",description:"",instructions:"You are a helpful, accurate assistant. Use only the information available to you; admit uncertainty.",provider_id:providers[0]?.id,model:"",temperature:0.7,enabled:true};
+ const a=state.agents.find(x=>x.id===editId)||{name:"",description:"",instructions:"You are a helpful, accurate assistant. Use only the information available to you; admit uncertainty.",provider_id:providers[0]?.id,model:"",temperature:0.7,enabled:true,tools:[]};
  return '<main class="content form-width"><div class="space"><div><p class="eyebrow">Agent studio</p><h1>'+(a.id?"Edit agent":"Create an agent")+'</h1></div>'+button("Cancel","cancel-edit","small")+'</div>'+
  '<form id="agent-form" class="panel"><div class="field"><label>Name</label><input name="name" required minlength="2" maxlength="80" value="'+esc(a.name)+'" placeholder="Research assistant"></div>'+
  '<div class="field"><label>Description</label><input name="description" maxlength="1500" value="'+esc(a.description)+'" placeholder="Helps me compare sources and summarize findings"></div>'+
@@ -89,6 +94,8 @@ function agentEditor(){
  '<div class="field"><label>Model identifier</label><div class="inline"><input name="model" list="model-options" required value="'+esc(a.model)+'" placeholder="llama3.2"><button type="button" class="button" data-action="discover-agent">Discover</button></div><datalist id="model-options">'+discovered.map(m=>'<option value="'+esc(m)+'"></option>').join("")+'</datalist><p class="hint">Type a model name or discover installed models from this provider.</p></div>'+
  '<div class="field"><label>System instructions</label><textarea name="instructions" required rows="7">'+esc(a.instructions)+'</textarea></div>'+
  '<div class="field"><label>Temperature (0–2)</label><input type="number" step="0.1" min="0" max="2" name="temperature" value="'+a.temperature+'"></div>'+
+ '<fieldset class="field tools"><legend>Tools</legend><p class="hint">Off by default. Your model must support tool calling. Tools marked “asks first” need the user’s approval every time.</p>'+
+ tools.map(t=>'<label class="checklabel"><input type="checkbox" data-tool="'+esc(t.name)+'" '+(a.tools.includes(t.name)?"checked":"")+'> '+esc(t.label)+(t.needs_approval?' <span class="pill">Asks first</span>':"")+'</label>').join("")+'</fieldset>'+
  '<label class="checklabel"><input type="checkbox" name="enabled" '+(a.enabled?"checked":"")+'> Active agent</label>'+
  '<div class="actions"><button class="button primary" type="submit">Save agent</button>'+(a.id?button("Delete","delete-agent","danger",'data-id="'+a.id+'"'):"")+'</div></form></main>';
 }
@@ -118,14 +125,34 @@ function chatScreen(){
     button("Start conversation","start-agent","primary",'data-id="'+a.id+'"')+'</div>').join("")+'</div>':
     emptyBlock("No active agents","An administrator must configure a provider and create an agent.",admin()?"models":"home","Get started"))+'</main>';
  }
- const a=state.agents.find(x=>x.id===chatData.agent_id);
+ const a=state.agents.find(x=>x.id===chatData.agent_id), stream=live.get(chatData.id), status=chatData.run?.status;
+ const loading=busy(), waiting=!loading&&status==="awaiting_approval";
  return '<div class="chat-layout"><div class="chat-header"><div class="inline"><div class="avatar">'+esc(a?.name[0]||"A")+'</div><div><strong>'+esc(a?.name||"Agent")+'</strong><div class="hint">'+esc(a?.model||"")+'</div></div></div>'+
  '<div class="actions">'+button("＋ New","new-chat","small") +button("Delete","delete-chat","small danger",'data-id="'+chatData.id+'"')+'</div></div>'+
- '<div class="chat-thread" aria-live="polite">'+(chatData.messages.length?chatData.messages.map(m=>'<article class="message '+esc(m.role)+'"><div class="avatar">'+(m.role==="user"?"U":esc(a?.name[0]||"A"))+'</div><div><div class="who">'+(m.role==="user"?"You":esc(a?.name||"Agent"))+'</div><div class="body">'+esc(m.content)+'</div></div></article>').join(""):
+ '<div class="chat-thread" aria-live="polite">'+(chatData.messages.length?chatData.messages.map(m=>'<article class="message '+esc(m.role)+'"><div class="avatar">'+(m.role==="user"?"U":esc(a?.name[0]||"A"))+'</div><div><div class="who">'+(m.role==="user"?"You":esc(a?.name||"Agent"))+'</div><div class="body">'+esc(m.content)+'</div>'+(m.tool_calls||[]).map(toolCard).join("")+'</div></article>').join(""):
  '<div class="chat-empty"><div class="avatar">✦</div><h1>What can I help you with?</h1><p class="lede">Powered by '+esc(a?.model||"your configured model")+'. This conversation stays in your workspace.</p></div>')+
- (loading?'<article class="message"><div class="avatar">✦</div><div class="body muted">Thinking…</div></article>':"")+'</div>'+
- '<form class="composer" id="message-form"><textarea name="content" required rows="2" maxlength="20000" placeholder="Message '+esc(a?.name||"agent")+'…" '+(loading?"disabled":"")+'></textarea><button class="button primary" type="submit" '+(loading?"disabled":"")+' aria-label="Send message">Send ↑</button></form>'+
+ (loading?'<article class="message"><div class="avatar">✦</div><div id="live-body" class="body'+(stream?.text?"":" muted")+'">'+esc(stream?.text||"Thinking…")+'</div></article>':"")+
+ (!loading&&["error","cancelled","interrupted"].includes(status)?'<p class="run-note" role="status">'+esc(chatData.run.error||(status==="cancelled"?"Stopped.":"The response was interrupted."))+'</p>':"")+
+ (!loading&&!waiting&&chatData.messages.length?'<div class="run-actions">'+button(status==="completed"||!status?"↻ Regenerate":"↻ Retry","retry","small flat")+'</div>':"")+'</div>'+
+ '<form class="composer" id="message-form"><textarea name="content" required rows="2" maxlength="20000" aria-label="Message" placeholder="'+(waiting?"Approve or deny the request above to continue":"Message "+esc(a?.name||"agent")+"…")+'" '+(loading||waiting?"disabled":"")+'></textarea>'+
+ (loading||waiting?button("■ Stop","cancel-run","danger",'type="button"'):'<button class="button primary" type="submit" aria-label="Send message">Send ↑</button>')+'</form>'+
  '<div class="chat-helper">Your model may run locally or remotely, according to your selected provider.</div></div>';
+}
+const CALL_LABEL={pending:"Needs your approval",approved:"Approved",executing:"Working…",done:"Done",error:"Failed",denied:"Not run",cancelled:"Stopped"};
+function toolCard(c){
+ const label=(tools.find(t=>t.name===c.tool)||{}).label||c.tool, pending=c.status==="pending"&&!busy();
+ return '<div class="tool-card '+esc(c.status)+'"><div class="space"><strong>'+esc(label)+'</strong><span class="pill">'+esc(CALL_LABEL[c.status]||c.status)+'</span></div>'+
+  Object.entries(c.arguments).map(([k,v])=>'<div class="hint">'+esc(k)+'</div><pre>'+esc(typeof v==="string"?v:JSON.stringify(v))+'</pre>').join("")+
+  (c.note?'<p class="run-note">'+esc(c.note)+'</p>':"")+
+  (c.result?'<details><summary>Result</summary><pre>'+esc(c.result)+'</pre></details>':"")+
+  (pending?'<div class="actions">'+button("Approve","approve-call","primary small",'data-id="'+c.id+'"')+button("Deny","deny-call","small",'data-id="'+c.id+'"')+'</div>':"")+'</div>';
+}
+function filesScreen(){
+ return '<main class="content"><div class="space"><div><p class="eyebrow">Private workspace</p><h1>Your files.</h1><p class="lede">Text files that agents with file tools can use in your conversations. Other users cannot see them.</p></div>'+
+ '<label class="button primary" for="file-upload">＋ Add text files</label><input id="file-upload" type="file" multiple class="visually-hidden"></div>'+
+ (files.length?'<div class="panel">'+files.map(f=>'<div class="listrow"><div><strong>'+esc(f.path)+'</strong><p>'+(f.size<1024?f.size+" bytes":(f.size/1024).toFixed(1)+" KB")+'</p></div><div class="actions">'+
+  '<a class="button small" download="'+esc(f.path.split("/").pop())+'" href="/api/files/content?path='+encodeURIComponent(f.path)+'">Download</a>'+button("Delete","delete-file","small danger",'data-path="'+esc(f.path)+'"')+'</div></div>').join("")+'</div>':
+ '<div class="empty"><div class="big">▤</div><h2>No files yet</h2><p class="lede">Add notes, CSVs or documents saved as text, up to 1 MB each.</p></div>')+'</main>';
 }
 function usersScreen(){
  if(!admin()){screen="home";return homeScreen();}
@@ -140,24 +167,68 @@ function usersScreen(){
  '<button type="submit" class="button primary">Create account</button></form><p class="hint section">Share the temporary password securely. Members can change it after signing in.</p></section></div></main>';
 }
 function settingsScreen(){
- return '<main class="content form-width"><p class="eyebrow">Administration</p><h1>Make the workspace yours.</h1><p class="lede">Branding and account controls are stored in the application database.</p>'+
- '<form id="settings-form" class="panel section"><h3>Appearance</h3><div class="field"><label>Workspace name</label><input name="site_name" value="'+brand()+'" required></div>'+
+ return '<main class="content form-width"><p class="eyebrow">Settings</p><h1>'+(admin()?"Make the workspace yours.":"Your account.")+'</h1>'+
+ (admin()?'<form id="settings-form" class="panel section"><h3>Appearance</h3><div class="field"><label>Workspace name</label><input name="site_name" value="'+brand()+'" required></div>'+
  '<div class="field"><label>Accent color</label><input type="color" name="accent_color" value="'+esc(state.branding.accent_color)+'" style="height:45px;padding:5px;max-width:130px"></div>'+
- '<button class="button primary" type="submit">Save settings</button></form>'+
+ '<button class="button primary" type="submit">Save settings</button></form>':"")+
  '<div class="panel section"><h3>Change your password</h3><form id="password-form"><div class="field"><label>Current password</label><input type="password" name="old_password" required></div>'+
  '<div class="field"><label>New password (12+ characters)</label><input type="password" name="new_password" required minlength="12"></div><button class="button" type="submit">Update password</button></form></div>'+
- '<div class="panel section"><h3>Recent administrative activity</h3>'+(audits.length?audits.slice(0,12).map(a=>'<div class="listrow"><div><strong>'+esc(a.action)+'</strong><p>'+esc(a.created_at)+'</p></div></div>').join(""):'<p class="hint">Open this tab to load the audit log.</p>')+'</div></main>';
+ (admin()?'<div class="panel section"><h3>Recent activity</h3>'+(audits.length?audits.slice(0,12).map(a=>'<div class="listrow"><div><strong>'+esc(a.action)+'</strong><p>'+esc(a.created_at)+' · '+esc(a.details)+'</p></div></div>').join(""):'<p class="hint">Open this tab to load the audit log.</p>')+'</div>':"")+'</main>';
 }
 async function enterChat(id) {
- chatData=await api("/api/chats/"+id); chatId=id;screen="chat"; render();
+ const data=await api("/api/chats/"+id);
+ chatData=data;chatId=id;screen="chat";render();watchRun();
 }
+const viewing = id => screen==="chat"&&chatId===id&&chatData;
+const busy = () => live.has(chatId)||chatData?.run?.status==="running";
+async function reloadChat(id){
+ const data=await api("/api/chats/"+id);
+ if(viewing(id)){chatData=data;render();watchRun();}
+}
+// A run started in another tab, or before a reload, has no local stream: poll until it ends.
+function watchRun(){
+ clearTimeout(pollTimer);
+ const id=chatId;
+ if(chatData?.run?.status==="running"&&!live.has(id))pollTimer=setTimeout(()=>{if(viewing(id))reloadChat(id).catch(e=>toast(e.message,true));},2000);
+}
+async function streamRun(id,action,body){
+ const run={text:""};live.set(id,run);
+ if(viewing(id))render();
+ try{
+  const r=await fetch("/api/chats/"+id+"/"+action,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json","x-csrf-token":state.csrf},body:body?JSON.stringify(body):undefined});
+  if(!r.ok){const d=await r.json().catch(()=>({}));const e=Error(typeof d.detail==="string"?d.detail:"Request failed ("+r.status+")");e.rejected=true;throw e;}
+  const reader=r.body.getReader(),decoder=new TextDecoder();let rest="";
+  for(;;){
+   const {done,value}=await reader.read();
+   if(done)break;
+   const lines=(rest+decoder.decode(value,{stream:true})).split("\n");rest=lines.pop();
+   for(const line of lines){
+    const e=JSON.parse(line);
+    if(e.type==="delta"){run.text+=e.text;showLive(id,run);}
+    else if(e.type==="step"){run.text="";if(viewing(id))await reloadChat(id);}
+   }
+  }
+ }finally{
+  live.delete(id);
+  state.chats=await api("/api/chats").catch(()=>state.chats);
+  await reloadChat(id).catch(()=>{});
+ }
+}
+function showLive(id,run){
+ const el=$("#live-body"),thread=$(".chat-thread");
+ if(!viewing(id)||!el)return;
+ const pinned=thread.scrollHeight-thread.scrollTop-thread.clientHeight<80;
+ el.classList.remove("muted");el.textContent=run.text;
+ if(pinned)thread.scrollTop=thread.scrollHeight;
+}
+async function loadFiles(){files=await api("/api/files");if(screen==="files")render();}
 async function startAgent(id){
  const c=await api("/api/chats",{method:"POST",body:JSON.stringify({agent_id:id})});
  await refresh(); await enterChat(c.id);
 }
 document.addEventListener("click",async event=>{
  const screenEl=event.target.closest("[data-screen]");
- if(screenEl){screen=screenEl.dataset.screen;editId=null;editingProvider=null;if(screen==="chat")chatData=null;if(screen==="settings"&&admin()){try{audits=await api("/api/audit")}catch(e){toast(e.message,true)}}render();return;}
+ if(screenEl){screen=screenEl.dataset.screen;editId=null;editingProvider=null;if(screen==="chat"){chatData=null;chatId=null;}if(screen==="files"){try{files=await api("/api/files")}catch(e){toast(e.message,true)}}if(screen==="settings"&&admin()){try{audits=await api("/api/audit")}catch(e){toast(e.message,true)}}render();return;}
  const chatEl=event.target.closest("[data-chat]");
  if(chatEl){try{await enterChat(Number(chatEl.dataset.chat))}catch(e){toast(e.message,true)}return;}
  const btn=event.target.closest("[data-action]");
@@ -166,7 +237,13 @@ document.addEventListener("click",async event=>{
  try{
    switch(action){
    case "logout":await api("/api/logout",{method:"POST"});chatData=null;screen="home";await refresh();break;
-   case "new-chat":screen="chat";chatData=null;render();break;
+   case "new-chat":screen="chat";chatData=null;chatId=null;render();break;
+   case "cancel-run":btn.disabled=true;await api("/api/chats/"+chatId+"/cancel",{method:"POST"});if(!live.has(chatId))await reloadChat(chatId);break;
+   case "retry":await streamRun(chatId,"retry");break;
+   case "approve-call":case "deny-call":{const chat=chatId;btn.disabled=true;
+    const d=await api("/api/tool-calls/"+id+"/decision",{method:"POST",body:JSON.stringify({approve:action==="approve-call"})});
+    if(d.remaining)await reloadChat(chat);else await streamRun(chat,"resume");break;}
+   case "delete-file":if(confirm("Permanently delete "+btn.dataset.path+"?")){await api("/api/files?path="+encodeURIComponent(btn.dataset.path),{method:"DELETE"});await loadFiles();}break;
    case "start-agent":await startAgent(id);break;
    case "open-chat":await enterChat(id);break;
    case "create-agent":editId=0;discovered=[];render();break;
@@ -192,7 +269,7 @@ document.addEventListener("submit",async event=>{
   if(form.id==="auth-form"){
    await api(state.claimed?"/api/login":"/api/bootstrap",{method:"POST",body:JSON.stringify(body)});screen="home";await refresh();
   }else if(form.id==="agent-form"){
-   const payload={...body,provider_id:Number(body.provider_id),temperature:Number(body.temperature),enabled:form.elements.enabled.checked};
+   const payload={...body,provider_id:Number(body.provider_id),temperature:Number(body.temperature),tools:[...form.querySelectorAll("[data-tool]:checked")].map(x=>x.dataset.tool),enabled:form.elements.enabled.checked};
    await api(editId?"/api/agents/"+editId:"/api/agents",{method:editId?"PUT":"POST",body:JSON.stringify(payload)});
    editId=null;await refresh();toast("Agent saved");
   }else if(form.id==="provider-form"){
@@ -201,16 +278,11 @@ document.addEventListener("submit",async event=>{
    await api(editingProvider?"/api/providers/"+editingProvider:"/api/providers",{method:editingProvider?"PUT":"POST",body:JSON.stringify(payload)});
    editingProvider=null;await refresh();toast("Model connection saved");
   }else if(form.id==="message-form"){
-   if(loading)return;
-   loading=true;
-   const value=body.content.trim();
-   if(!value){loading=false;return}
-   const old=[...chatData.messages];
-   chatData.messages.push({role:"user",content:value});render();
-   const r=await api("/api/chats/"+chatId+"/messages",{method:"POST",body:JSON.stringify({content:value})});
-   loading=false;
-   await enterChat(chatId);state.chats=await api("/api/chats");
-   render();
+   const value=body.content.trim(),id=chatId;
+   if(!value||busy())return;
+   chatData.messages.push({role:"user",content:value});
+   try{await streamRun(id,"stream",{content:value});}
+   catch(e){const box=$("#message-form textarea");if(e.rejected&&viewing(id)&&box)box.value=value;throw e;}
   }else if(form.id==="user-form"){
    await api("/api/users",{method:"POST",body:JSON.stringify(body)});await refresh();toast("Account created");
   }else if(form.id==="settings-form"){
@@ -219,8 +291,27 @@ document.addEventListener("submit",async event=>{
    await api("/api/profile/password",{method:"POST",body:JSON.stringify(body)});form.reset();toast("Password changed; other sessions revoked");
   }
  }catch(e){
-   if(form.id==="message-form"){loading=false;await enterChat(chatId).catch(()=>{});}
    toast(e.message,true);
  }finally{if(submit&&submit.isConnected)submit.disabled=false;}
+});
+document.addEventListener("change",async event=>{
+ const el=event.target;
+ try{
+  if(el.id==="chat-picker"&&el.value)await enterChat(Number(el.value));
+  if(el.id==="file-upload"){
+   for(const f of el.files){
+    if(f.size>1000000)throw Error(f.name+" is larger than 1 MB");
+    const bytes=await f.arrayBuffer();let content;
+    try{content=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(bytes);}catch{throw Error(f.name+" is not a UTF-8 text file");}
+    if(files.some(x=>x.path===f.name)&&!confirm("Replace the existing "+f.name+"?"))continue;
+    await api("/api/files",{method:"PUT",body:JSON.stringify({path:f.name,content})});
+   }
+   await loadFiles();
+  }
+ }catch(e){toast(e.message,true);if(el.id==="file-upload")loadFiles().catch(()=>{});}
+});
+// Enter sends on devices with a keyboard; Shift+Enter adds a line.
+document.addEventListener("keydown",event=>{
+ if(event.key==="Enter"&&!event.shiftKey&&!event.isComposing&&event.target.closest("#message-form textarea")&&matchMedia("(pointer:fine)").matches){event.preventDefault();event.target.form.requestSubmit();}
 });
 refresh().catch(e=>{toast(e.message,true);$("#root").innerHTML='<main class="loading">Unable to open workspace. Reload to retry.</main>'});

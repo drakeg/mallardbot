@@ -1,22 +1,32 @@
 """MallardBot: model-independent, self-hosted multi-agent assistant."""
-import json
 import ipaddress
+import json
 import os
-import re
 import time
 from collections import defaultdict, deque
+from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import select, func, text, delete
+from sqlalchemy import select, func, text, delete, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from .db import SessionLocal, IS_SQLITE, User, LoginSession, Provider, Agent, Chat, Message, Setting, Audit, now
+from .db import SessionLocal, IS_SQLITE, User, LoginSession, Provider, Agent, Chat, Message, Setting, Audit, AgentTool, Run, ToolCall, now
+from . import runner, tools
 from .security import decrypt, encrypt, hash_password, valid_password, new_session, token_hash
 
-app = FastAPI(title="MallardBot", version="0.1.0", docs_url=None, redoc_url=None)
+MAX_ACTIVE_RUNS = 4
+
+@asynccontextmanager
+async def lifespan(_):
+    runner.recover()
+    yield
+    await runner.shutdown()
+
+app = FastAPI(title="MallardBot", version="0.2.0", lifespan=lifespan, docs_url=None, redoc_url=None)
 STATIC = os.path.join(os.path.dirname(__file__), "..", "static")
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 ATTEMPTS = defaultdict(deque)
@@ -40,6 +50,14 @@ class AgentPayload(BaseModel):
     model: str = Field(min_length=1, max_length=200)
     temperature: float = Field(default=0.7, ge=0, le=2)
     enabled: bool = True
+    tools: list[str] | None = Field(default=None, max_length=50)  # None leaves existing grants unchanged
+
+class DecisionPayload(BaseModel):
+    approve: bool
+
+class FilePayload(BaseModel):
+    path: str = Field(min_length=1, max_length=300)
+    content: str = Field(max_length=tools.MAX_FILE_BYTES)
 
 class MessagePayload(BaseModel):
     content: str = Field(min_length=1, max_length=20000)
@@ -108,8 +126,14 @@ def user_json(u):
 def provider_json(p):
     return {"id": p.id, "name": p.name, "base_url": p.base_url, "has_key": bool(p.encrypted_key), "enabled": p.enabled}
 
-def agent_json(a):
-    return {"id": a.id, "name": a.name, "description": a.description, "instructions": a.instructions, "model": a.model, "provider_id": a.provider_id, "temperature": a.temperature, "enabled": a.enabled}
+def grants(db):
+    result = defaultdict(list)
+    for g in db.scalars(select(AgentTool).order_by(AgentTool.tool)):
+        result[g.agent_id].append(g.tool)
+    return result
+
+def agent_json(a, granted=()):
+    return {"id": a.id, "tools": list(granted), "name": a.name, "description": a.description, "instructions": a.instructions, "model": a.model, "provider_id": a.provider_id, "temperature": a.temperature, "enabled": a.enabled}
 
 def validate_endpoint(url):
     u = urlparse(url)
@@ -150,7 +174,8 @@ def state(request: Request, db: Session = Depends(db_session)):
         if user and user.enabled:
             base["user"] = user_json(user)
             base["csrf"] = sess.csrf_token
-            base["agents"] = [agent_json(a) for a in db.scalars(select(Agent).where(Agent.enabled == True).order_by(Agent.id)).all()]
+            granted = grants(db)
+            base["agents"] = [agent_json(a, granted[a.id]) for a in db.scalars(select(Agent).where(Agent.enabled == True).order_by(Agent.id)).all()]
             base["chats"] = [{"id": c.id, "title": c.title, "agent_id": c.agent_id} for c in db.scalars(select(Chat).where(Chat.user_id == user.id).order_by(Chat.id.desc())).all()]
     return base
 
@@ -266,23 +291,39 @@ async def models(provider_id: int, auth=Depends(current_auth), db: Session = Dep
 
 @app.get("/api/agents")
 def get_agents(auth=Depends(current_auth), db: Session = Depends(db_session)):
-    return [agent_json(a) for a in db.scalars(select(Agent).order_by(Agent.id)).all()]
+    granted = grants(db)
+    return [agent_json(a, granted[a.id]) for a in db.scalars(select(Agent).order_by(Agent.id)).all()]
+
+@app.get("/api/tools")
+def get_tools(auth=Depends(current_auth)):
+    return [{"name": t.name, "label": t.label, "description": t.description, "needs_approval": t.needs_approval} for t in tools.REGISTRY.values()]
+
+def set_grants(db, actor, agent_id, names):
+    if names is not None:
+        if any(n not in tools.REGISTRY for n in names): fail(422, "Unknown tool")
+        db.execute(delete(AgentTool).where(AgentTool.agent_id == agent_id))
+        for n in sorted(set(names)): db.add(AgentTool(agent_id=agent_id, tool=n))
+        audit(db, actor, "agent.tools.set", f"agent={agent_id} tools={','.join(sorted(set(names))) or 'none'}")
+    db.flush()
+    return db.scalars(select(AgentTool.tool).where(AgentTool.agent_id == agent_id).order_by(AgentTool.tool)).all()
 
 @app.post("/api/agents", status_code=201)
 def create_agent(payload: AgentPayload, auth=Depends(auth_admin), db: Session = Depends(db_session)):
     if not db.get(Provider, payload.provider_id): fail(422, "Provider not found")
-    a = Agent(**payload.model_dump())
-    db.add(a); db.flush(); audit(db, auth[0].id, "agent.created", str(a.id)); db.commit()
-    return agent_json(a)
+    a = Agent(**payload.model_dump(exclude={"tools"}))
+    db.add(a); db.flush(); granted = set_grants(db, auth[0].id, a.id, payload.tools)
+    audit(db, auth[0].id, "agent.created", str(a.id)); db.commit()
+    return agent_json(a, granted)
 
 @app.put("/api/agents/{agent_id}")
 def update_agent(agent_id: int, payload: AgentPayload, auth=Depends(auth_admin), db: Session = Depends(db_session)):
     a = db.get(Agent, agent_id)
     if not a: fail(404, "Agent not found")
     if not db.get(Provider, payload.provider_id): fail(422, "Provider not found")
-    for k,v in payload.model_dump().items(): setattr(a,k,v)
+    for k,v in payload.model_dump(exclude={"tools"}).items(): setattr(a,k,v)
+    granted = set_grants(db, auth[0].id, a.id, payload.tools)
     audit(db, auth[0].id, "agent.updated", str(a.id)); db.commit()
-    return agent_json(a)
+    return agent_json(a, granted)
 
 @app.delete("/api/agents/{agent_id}")
 def delete_agent(agent_id: int, auth=Depends(auth_admin), db: Session = Depends(db_session)):
@@ -290,6 +331,7 @@ def delete_agent(agent_id: int, auth=Depends(auth_admin), db: Session = Depends(
     if not a: fail(404, "Agent not found")
     if db.scalar(select(func.count(Chat.id)).where(Chat.agent_id == a.id)):
         fail(409, "Agent has conversations. Disable it instead to preserve history.")
+    db.execute(delete(AgentTool).where(AgentTool.agent_id == a.id))
     db.delete(a); audit(db, auth[0].id, "agent.deleted", str(agent_id)); db.commit()
     return {"ok": True}
 
@@ -310,51 +352,154 @@ def own_chat(db, chat_id, user_id):
     if not c or c.user_id != user_id: fail(404, "Conversation not found")
     return c
 
+def last_run(db, chat_id):
+    return db.scalar(select(Run).where(Run.chat_id == chat_id).order_by(Run.id.desc()).limit(1))
+
+def call_json(t, user_id):
+    arguments = json.loads(t.arguments)
+    note = ""
+    if t.status == "pending" and t.tool == "write_file":
+        try:
+            if tools.safe_path(user_id, arguments["path"]).exists(): note = "This replaces an existing file."
+        except tools.ToolError:
+            pass
+    return {"id": t.id, "tool": t.tool, "arguments": arguments, "status": t.status, "result": t.result, "note": note}
+
 @app.get("/api/chats/{chat_id}")
 def read_chat(chat_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
     c = own_chat(db, chat_id, auth[0].id)
     messages = db.scalars(select(Message).where(Message.chat_id == c.id).order_by(Message.id)).all()
-    return {"id": c.id, "title": c.title, "agent_id": c.agent_id, "messages": [{"id": m.id, "role": m.role, "content": m.content} for m in messages]}
+    calls = defaultdict(list)
+    for t in db.scalars(select(ToolCall).where(ToolCall.chat_id == c.id).order_by(ToolCall.id)):
+        calls[t.message_id].append(call_json(t, auth[0].id))
+    run = last_run(db, c.id)
+    return {"id": c.id, "title": c.title, "agent_id": c.agent_id,
+            "run": {"status": run.status, "error": run.error} if run else None,
+            "messages": [{"id": m.id, "role": m.role, "content": m.content, "tool_calls": calls[m.id]} for m in messages]}
 
 @app.delete("/api/chats/{chat_id}")
-def delete_chat(chat_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
+async def delete_chat(chat_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
     c = own_chat(db, chat_id, auth[0].id)
+    run = last_run(db, c.id)
+    if run and run.status in ("running", "awaiting_approval"):
+        db.rollback()  # Release the read snapshot while the run records its final state.
+        await runner.cancel(run.id)
+        c = own_chat(db, chat_id, auth[0].id)
+    db.execute(delete(ToolCall).where(ToolCall.chat_id == c.id))
+    db.execute(delete(Run).where(Run.chat_id == c.id))
     db.execute(delete(Message).where(Message.chat_id == c.id))
     db.delete(c); db.commit()
     return {"ok": True}
 
-@app.post("/api/chats/{chat_id}/messages")
-async def chat_message(chat_id: int, payload: MessagePayload, auth=Depends(current_auth), db: Session = Depends(db_session)):
-    c = own_chat(db, chat_id, auth[0].id)
-    agent = db.get(Agent, c.agent_id)
+def begin_run(db, chat, user, content=None):
+    """Store the user message and open a run. A partial unique index allows one active run per chat."""
+    agent = db.get(Agent, chat.agent_id)
     provider = db.get(Provider, agent.provider_id) if agent else None
     if not agent or not provider or not agent.enabled or not provider.enabled:
         fail(409, "Agent or model provider is disabled")
-    prior = db.scalars(select(Message).where(Message.chat_id == c.id).order_by(Message.id.desc()).limit(24)).all()
-    context = [{"role": "system", "content": agent.instructions}]
-    context += [{"role": m.role, "content": m.content} for m in reversed(prior)]
-    context.append({"role": "user", "content": payload.content})
-    headers = {"Authorization": f"Bearer {decrypt(provider.encrypted_key)}"} if provider.encrypted_key else {}
+    active = db.scalar(select(func.count(Run.id)).join(Chat, Chat.id == Run.chat_id).where(Chat.user_id == user.id, Run.status == "running"))
+    if active >= MAX_ACTIVE_RUNS:
+        fail(429, "Too many responses in progress. Wait for one to finish.")
     try:
-        async with httpx.AsyncClient(timeout=120, trust_env=False, follow_redirects=False) as client:
-            r = await client.post(provider.base_url + "/chat/completions",
-                json={"model": agent.model, "messages": context, "temperature": agent.temperature, "stream": False}, headers=headers)
-        if r.status_code >= 400:
-            fail(502, f"Model server returned HTTP {r.status_code}. Check the model and provider settings.")
-        data = r.json()
-        content = data["choices"][0]["message"]["content"]
-        if not isinstance(content, str):
-            fail(502, "Model returned unsupported content")
-    except HTTPException:
-        raise
-    except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError):
-        fail(502, "Unable to reach the model or parse its response. Check your provider settings.")
-    db.add(Message(chat_id=c.id, role="user", content=payload.content))
-    db.add(Message(chat_id=c.id, role="assistant", content=content))
-    if c.title == "New conversation":
-        c.title = payload.content[:75]
+        run = Run(chat_id=chat.id)
+        db.add(run); db.flush()
+        if content is not None:
+            db.add(Message(chat_id=chat.id, role="user", content=content))
+            if chat.title == "New conversation": chat.title = content[:75]
+        else:
+            newest = db.scalar(select(Message).where(Message.chat_id == chat.id).order_by(Message.id.desc()).limit(1))
+            if not newest: fail(409, "There is nothing to retry")
+            # Replace the final answer, but keep steps whose tools already ran.
+            if newest.role == "assistant" and not db.scalar(select(func.count(ToolCall.id)).where(ToolCall.message_id == newest.id)):
+                db.delete(newest)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        fail(409, "This conversation already has a response in progress. Approve, deny or stop it first.")
+    return runner.start(run.id, chat.id, user.id)
+
+def stream(handle):
+    return StreamingResponse(handle.events(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+@app.post("/api/chats/{chat_id}/stream")
+async def stream_message(chat_id: int, payload: MessagePayload, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    return stream(begin_run(db, own_chat(db, chat_id, auth[0].id), auth[0], payload.content))
+
+@app.post("/api/chats/{chat_id}/retry")
+async def retry_message(chat_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    return stream(begin_run(db, own_chat(db, chat_id, auth[0].id), auth[0]))
+
+@app.post("/api/chats/{chat_id}/messages")
+async def chat_message(chat_id: int, payload: MessagePayload, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    """Non-streaming variant for API clients."""
+    handle = begin_run(db, own_chat(db, chat_id, auth[0].id), auth[0], payload.content)
+    async for line in handle.events():
+        event = json.loads(line)
+    if event["status"] == "error":
+        fail(502, event["error"])
+    newest = db.scalar(select(Message).where(Message.chat_id == chat_id).order_by(Message.id.desc()).limit(1))
+    return {"role": "assistant", "content": newest.content if newest and newest.role == "assistant" else "", "status": event["status"]}
+
+@app.post("/api/chats/{chat_id}/cancel")
+async def cancel_run(chat_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    c = own_chat(db, chat_id, auth[0].id)
+    run = last_run(db, c.id)
+    if not run or run.status not in ("running", "awaiting_approval"):
+        fail(409, "Nothing is in progress")
+    db.rollback()
+    await runner.cancel(run.id)
+    audit(db, auth[0].id, "run.cancelled", f"run={run.id} chat={chat_id}")
     db.commit()
-    return {"role": "assistant", "content": content}
+    return {"ok": True}
+
+@app.post("/api/tool-calls/{call_id}/decision")
+async def decide_tool_call(call_id: int, payload: DecisionPayload, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    call = db.get(ToolCall, call_id)
+    if not call: fail(404, "Request not found")
+    own_chat(db, call.chat_id, auth[0].id)
+    values = {"status": "approved"} if payload.approve else {"status": "denied", "result": "The user denied this action."}
+    # Conditional update: a request can be decided exactly once.
+    if not db.execute(update(ToolCall).where(ToolCall.id == call_id, ToolCall.status == "pending").values(**values)).rowcount:
+        fail(409, "This request was already decided")
+    audit(db, auth[0].id, "tool.approved" if payload.approve else "tool.denied", f"{call.tool} call={call_id} chat={call.chat_id}")
+    db.commit()
+    return {"remaining": db.scalar(select(func.count(ToolCall.id)).where(ToolCall.run_id == call.run_id, ToolCall.status == "pending"))}
+
+@app.post("/api/chats/{chat_id}/resume")
+async def resume_run(chat_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    c = own_chat(db, chat_id, auth[0].id)
+    run = last_run(db, c.id)
+    if not run or run.status != "awaiting_approval": fail(409, "Nothing is waiting to resume")
+    if db.scalar(select(func.count(ToolCall.id)).where(ToolCall.run_id == run.id, ToolCall.status == "pending")):
+        fail(409, "Decide every pending request first")
+    if not db.execute(update(Run).where(Run.id == run.id, Run.status == "awaiting_approval").values(status="running")).rowcount:
+        fail(409, "Already resumed")
+    db.commit()
+    return stream(runner.start(run.id, c.id, auth[0].id))
+
+def file_action(action, *args):
+    try:
+        return action(*args)
+    except tools.ToolError as exc:
+        fail(422, str(exc))
+
+@app.get("/api/files")
+def get_files(auth=Depends(current_auth)):
+    return tools.list_files(auth[0].id)
+
+@app.get("/api/files/content")
+def get_file(path: str, auth=Depends(current_auth)):
+    return PlainTextResponse(file_action(tools.read_file, auth[0].id, path),
+        headers={"Content-Disposition": "attachment", "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
+
+@app.put("/api/files")
+def put_file(payload: FilePayload, auth=Depends(current_auth)):
+    return {"size": file_action(tools.write_file, auth[0].id, payload.path, payload.content)}
+
+@app.delete("/api/files")
+def remove_file(path: str, auth=Depends(current_auth)):
+    file_action(tools.delete_file, auth[0].id, path)
+    return {"ok": True}
 
 @app.get("/api/settings")
 def get_settings(auth=Depends(current_auth), db: Session = Depends(db_session)):
