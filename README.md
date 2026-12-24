@@ -121,3 +121,6 @@ The original implementation is Python/FastAPI, SQLAlchemy with Alembic migration
 See [research notes](docs/REVERSE_ENGINEERING.md), [roadmap](BACKLOG.md), and [sprints](SPRINTS.md).
 
 Developed by Mad Mallard Solutions. This project is independent of OpenBot and its maintainers.
+
+### Agent memory
+Open Agents → Memory to save personal context for a specific agent. It is included in future model requests, is not shared with other users, and can be cleared by saving an empty field. Do not store secrets; configured model providers receive this context. Existing conversations and backups are not retroactively erased.

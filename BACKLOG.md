@@ -10,7 +10,7 @@
 | Done | Tool registry / approvals | No risky agent action executes without a user-granted scope |
 | Done | Agent tool workflows | File read/write, URL fetch and explicit approval audit |
 | P1 | Real-model tool check | qwen3 or similar completes a write with approval |
-| P1 | Agent memory | User-visible, editable and deletable memory per agent |
+| Done | Agent memory | User-visible, editable and deletable memory per agent |
 | P1 | Provider health tests | Detect schema quirks, model list fallback, retry and timeout UX |
 | Done | Mobile UX | Conversation picker, responsive settings and touch targets |
 | Done | Scheduling | Persistent queue, retries, crash recovery, run history |
