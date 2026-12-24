@@ -69,11 +69,11 @@ function topbar(){
       state.chats.map(c=>'<option value="'+c.id+'" '+(screen==="chat"&&chatId===c.id?"selected":"")+'>'+esc(c.title)+'</option>').join("")+'</select></div>':"");
 }
 function homeScreen(){
-  return '<main class="content"><p class="eyebrow">Personal AI control center</p>'+
-  '<div class="space flock-hero"><div><h1>Welcome to '+brand()+'</h1><p class="lede">One workspace for independent AI agents. Connect your own inference server, choose any compatible model, and take control of your workflow.</p></div>'+
-  '<div class="hero-companion">'+duck(null,"idle")+button("＋ New conversation","new-chat","primary")+'</div></div>'+
+  return '<main class="content flock-home"><p class="eyebrow">Personal AI control center</p>'+
+  '<div class="space flock-hero"><div class="hero-copy"><h1>Welcome to '+brand()+'</h1><p class="lede">Your AI. Your models. Your flock. Bring your own models and give every assistant a personality.</p><div class="actions">'+button("＋ New conversation","new-chat","primary")+'<button class="button" data-screen="agents">Manage flock</button></div></div>'+
+  '<div class="hero-companion">'+duck(null,"idle")+'</div></div>'+
   '<p class="eyebrow section">Your flock</p>'+
-  (state.agents.length?'<div class="cols">'+state.agents.filter(a=>a.enabled).map(a=>'<div class="tile flock-tile"><div class="tile-top">'+duck(a,"idle")+'<span class="pill">'+esc(a.model)+'</span></div><h3>'+esc(a.name)+'</h3><p>'+esc(a.description||"A focused, configurable AI assistant.")+'</p>'+
+  (state.agents.length?'<div class="cols flock-grid">'+state.agents.filter(a=>a.enabled).map(a=>'<div class="tile flock-tile"><div class="tile-top">'+duck(a,"idle")+'<span class="pill">'+esc(a.model)+'</span></div><h3>'+esc(a.name)+'</h3><p>'+esc(a.description||"A focused, configurable AI assistant.")+'</p>'+
     '<div class="actions">'+button("Start chatting ↗","start-agent","primary small",'data-id="'+a.id+'"')+'</div></div>').join("")+'</div>':emptyBlock("No agents yet","Connect a model server, then build your first assistant.",admin()?"models":"chat","Configure models"))+
   '<div class="section"><div class="space"><h2>Recent conversations</h2><span class="muted">'+state.chats.length+' total</span></div>'+
   (state.chats.length?'<div class="panel">'+state.chats.slice(0,6).map(c=>'<div class="listrow"><div><strong>'+esc(c.title)+'</strong><p>'+esc((state.agents.find(a=>a.id===c.agent_id)||{}).name||"Agent")+'</p></div>'+button("Open","open-chat","small",'data-id="'+c.id+'"')+'</div>').join("")+'</div>':'<p class="muted">Your conversations will appear here.</p>')+'</div></main>';
