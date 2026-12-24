@@ -10,6 +10,7 @@ from playwright.sync_api import sync_playwright, expect
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 from fake_model import serve
+from receivers import webhook
 PORT = 18098
 URL = f"http://127.0.0.1:{PORT}"
 REAL = os.getenv("MALLARDBOT_E2E_URL")
@@ -116,6 +117,32 @@ def scenario(page, base_url, model):
         page.locator('button[data-action="delete-schedule"]').click()
         expect(page.get_by_text("No schedules yet")).to_be_visible()
         ok("schedule create, run, approve, pause, edit, delete")
+        hook = webhook()
+        nav("settings"); page.locator('button[data-action="create-connector"]').click()
+        page.locator("#c-name").fill("Team hook"); page.locator("#c-kind").select_option("email")
+        expect(page.locator("#c-url")).to_be_hidden(); expect(page.locator("#c-host")).to_be_visible()
+        page.locator("#c-kind").select_option("webhook"); page.locator("#c-url").fill(hook.url)
+        shot("connector-editor")
+        page.locator('#connector-form button[type="submit"]').click()
+        page.locator('button[data-action="test-connector"]').click()
+        expect(page.get_by_text("Test message sent")).to_be_visible(); assert hook.seen[0]["body"]["subject"] == "MallardBot test"
+        page.locator("#notify-connector").select_option(label="Team hook (Webhook)")
+        expect(page.get_by_text("Notifications updated")).to_be_visible()
+        page.reload(); nav("settings"); expect(page.locator("#notify-connector option:checked")).to_have_text("Team hook (Webhook)")
+        shot("settings")
+        page.locator("#inbox-button").click(); expect(page.get_by_text("Morning report: needs your approval")).to_be_visible()
+        shot("notifications")
+        page.locator('button[data-action="read-all"]').click(); expect(page.locator("#inbox-button .pill")).to_have_count(0)
+        ok("connector, test message, notification settings and inbox")
+        nav("agents"); page.locator('button[data-action="create-agent"]').click()
+        page.locator('#agent-form [name="name"]').fill("Front desk"); page.locator('#agent-form [name="model"]').fill(model)
+        page.locator("[data-handoff]").check(); shot("handoff-editor")
+        page.locator('#agent-form button[type="submit"]').click()
+        page.locator(".tile", has_text="Front desk").locator('button[data-action="start-agent"]').click()
+        send('TOOL hand_off {"agent":"QA Assistant","task":"Finish this"}')
+        expect(page.locator(".message.assistant .who")).to_have_text(["Front desk", "QA Assistant"])
+        expect(page.locator(".chat-header strong")).to_have_text("QA Assistant"); shot("handoff")
+        ok("agent handoff keeps attribution")
     nav("settings"); page.locator('[name="site_name"]').fill("Independent Workspace")
     page.locator('#settings-form button[type="submit"]').click()
     expect(page.locator(".brand").first).to_contain_text("Independent Workspace")

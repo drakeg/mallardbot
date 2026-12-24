@@ -91,6 +91,7 @@ class Message(Base):
     chat_id: Mapped[int] = mapped_column(ForeignKey("chats.id", ondelete="CASCADE"), index=True)
     role: Mapped[str] = mapped_column(String(16))
     content: Mapped[str] = mapped_column(Text())
+    agent_name: Mapped[str] = mapped_column(String(80), default="", server_default="")  # Kept as text so history survives renames.
     created_at: Mapped[datetime] = mapped_column(DateTime(), default=now)
 
 class Setting(Base):
@@ -172,6 +173,43 @@ class ScheduleJob(Base):
     run_id: Mapped[int | None] = mapped_column(ForeignKey("runs.id", ondelete="SET NULL"))
     error: Mapped[str] = mapped_column(Text(), default="")
     finished_at: Mapped[datetime | None] = mapped_column(DateTime())
+
+class AgentHandoff(Base):
+    """Permission for one agent to pass a conversation to another."""
+    __tablename__ = "agent_handoffs"
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agents.id", ondelete="CASCADE"), primary_key=True)
+    target_id: Mapped[int] = mapped_column(ForeignKey("agents.id", ondelete="CASCADE"), primary_key=True)
+
+class Connector(Base):
+    """config is safe to show to administrators; URLs and passwords are only in encrypted_secret."""
+    __tablename__ = "connectors"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(80), unique=True)
+    kind: Mapped[str] = mapped_column(String(16))
+    config: Mapped[str] = mapped_column(Text(), default="{}")
+    encrypted_secret: Mapped[str] = mapped_column(Text(), default="")
+    enabled: Mapped[bool] = mapped_column(Boolean(), default=True)
+
+class NotifyPref(Base):
+    __tablename__ = "notify_prefs"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    connector_id: Mapped[int] = mapped_column(ForeignKey("connectors.id", ondelete="CASCADE"))
+
+class Notification(Base):
+    """delivery: empty (in-app only), pending, sent, failed."""
+    __tablename__ = "notifications"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(24))
+    title: Mapped[str] = mapped_column(String(200))
+    chat_id: Mapped[int | None] = mapped_column(ForeignKey("chats.id", ondelete="SET NULL"))
+    read: Mapped[bool] = mapped_column(Boolean(), default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=now)
+    connector_id: Mapped[int | None] = mapped_column(ForeignKey("connectors.id", ondelete="SET NULL"))
+    delivery: Mapped[str] = mapped_column(String(16), default="", index=True)
+    attempts: Mapped[int] = mapped_column(Integer(), default=0)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(), default=now)
+    delivery_error: Mapped[str] = mapped_column(Text(), default="")
 
 # --- Migrations ------------------------------------------------------------
 

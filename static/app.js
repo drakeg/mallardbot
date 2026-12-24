@@ -3,7 +3,7 @@ const $ = (sel, root=document) => root.querySelector(sel);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
 let state = {claimed:true, user:null, agents:[], chats:[], branding:{site_name:"MallardBot",accent_color:"#5bd5bd"}};
 let tools=[], files=[], live=new Map(), pollTimer;
-let providers=[], users=[], audits=[], screen="home", chatId=null, chatData=null, editId=null, editingProvider=null, schedules=[], editingSchedule=null, scheduleTimer, discovered=[], toastTimer;
+let providers=[], users=[], audits=[], screen="home", chatId=null, chatData=null, editId=null, editingProvider=null, schedules=[], connectors=[], editingConnector=null, inbox={unread:0,items:[]}, inboxTimer, editingSchedule=null, scheduleTimer, discovered=[], toastTimer;
 const admin = () => state.user && ["owner","admin"].includes(state.user.role);
 const brand = () => esc(state.branding.site_name);
 function toast(message,error=false) {
@@ -22,7 +22,8 @@ async function refresh() {
   state=await api("/api/state");
   document.documentElement.style.setProperty("--accent",state.branding.accent_color);
   if(state.user){
-    [providers,state.agents,state.chats,tools,schedules]=await Promise.all([api("/api/providers"),api("/api/agents"),api("/api/chats"),api("/api/tools"),api("/api/schedules")]);
+    [providers,state.agents,state.chats,tools,schedules,connectors,inbox]=await Promise.all([api("/api/providers"),api("/api/agents"),api("/api/chats"),api("/api/tools"),api("/api/schedules"),api("/api/connectors"),api("/api/notifications")]);
+    watchInbox();
     if(admin())users=await api("/api/users");
   }
   render();
@@ -33,7 +34,7 @@ function render() {
   document.title=state.branding.site_name+" — Your AI workspace";
   if(!state.user){$("#root").innerHTML=authScreen();return;}
   $("#root").innerHTML='<div class="app"><aside class="rail">'+sidebar()+'</aside><div class="main">'+topbar()+
-    (screen==="chat"?chatScreen():screen==="agents"?agentsScreen():screen==="models"?modelsScreen():screen==="files"?filesScreen():screen==="schedules"?schedulesScreen():screen==="users"?usersScreen():screen==="settings"?settingsScreen():homeScreen())+
+    (screen==="chat"?chatScreen():screen==="agents"?agentsScreen():screen==="models"?modelsScreen():screen==="files"?filesScreen():screen==="schedules"?schedulesScreen():screen==="notifications"?inboxScreen():screen==="users"?usersScreen():screen==="settings"?settingsScreen():homeScreen())+
     '<footer>Independent AI infrastructure · <a href="https://github.com/drakeg/mallardbot" target="_blank" rel="noopener">Open-source MIT</a> · Developed by Mad Mallard Solutions</footer></div></div>';
   if(screen==="chat") {const thread=$(".chat-thread"); if(thread)thread.scrollTop=thread.scrollHeight;}
 }
@@ -60,7 +61,7 @@ function sidebar() {
 }
 function topbar(){
   return '<header class="topbar"><div class="crumb">'+esc(screen==="home"?"Workspace":screen==="models"?"Model connections":screen==="users"?"Team access":screen==="settings"?"Administration":screen)+"</div>"+
-    '<div class="top-actions"><span class="chip"><span class="dot"></span> Self-hosted</span>'+
+    '<div class="top-actions"><button class="button flat small" data-screen="notifications" id="inbox-button">'+inboxLabel()+'</button><span class="chip hide-small"><span class="dot"></span> Self-hosted</span>'+
     '<button class="button flat small mobile-only" data-action="logout">Sign out</button></div></header>'+
     (state.chats.length?'<div class="mobile-only chat-picker"><select id="chat-picker" aria-label="Open a conversation"><option value="">Conversations…</option>'+
       state.chats.map(c=>'<option value="'+c.id+'" '+(screen==="chat"&&chatId===c.id?"selected":"")+'>'+esc(c.title)+'</option>').join("")+'</select></div>':"");
@@ -86,7 +87,8 @@ function agentsScreen(){
  '<div class="actions">'+(a.enabled?button("Chat","start-agent","primary small",'data-id="'+a.id+'"'):"")+(admin()?button("Edit","edit-agent","small",'data-id="'+a.id+'"'):"")+'</div></div>').join("")+'</div>':emptyBlock("Build your first agent","Connect your model endpoint first, then assign a model and custom instructions.",admin()?"models":"home","Open model settings"))+'</main>';
 }
 function agentEditor(){
- const a=state.agents.find(x=>x.id===editId)||{name:"",description:"",instructions:"You are a helpful, accurate assistant. Use only the information available to you; admit uncertainty.",provider_id:providers[0]?.id,model:"",temperature:0.7,enabled:true,tools:[]};
+ const a=state.agents.find(x=>x.id===editId)||{name:"",description:"",instructions:"You are a helpful, accurate assistant. Use only the information available to you; admit uncertainty.",provider_id:providers[0]?.id,model:"",temperature:0.7,enabled:true,tools:[],handoffs:[]};
+ const others=state.agents.filter(x=>x.id!==a.id);
  return '<main class="content form-width"><div class="space"><div><p class="eyebrow">Agent studio</p><h1>'+(a.id?"Edit agent":"Create an agent")+'</h1></div>'+button("Cancel","cancel-edit","small")+'</div>'+
  '<form id="agent-form" class="panel"><div class="field"><label>Name</label><input name="name" required minlength="2" maxlength="80" value="'+esc(a.name)+'" placeholder="Research assistant"></div>'+
  '<div class="field"><label>Description</label><input name="description" maxlength="1500" value="'+esc(a.description)+'" placeholder="Helps me compare sources and summarize findings"></div>'+
@@ -96,6 +98,8 @@ function agentEditor(){
  '<div class="field"><label>Temperature (0–2)</label><input type="number" step="0.1" min="0" max="2" name="temperature" value="'+a.temperature+'"></div>'+
  '<fieldset class="field tools"><legend>Tools</legend><p class="hint">Off by default. Your model must support tool calling. Tools marked “asks first” need the user’s approval every time.</p>'+
  tools.map(t=>'<label class="checklabel"><input type="checkbox" data-tool="'+esc(t.name)+'" '+(a.tools.includes(t.name)?"checked":"")+'> '+esc(t.label)+(t.needs_approval?' <span class="pill">Asks first</span>':"")+'</label>').join("")+'</fieldset>'+
+ (others.length?'<fieldset class="field tools"><legend>Can hand off to</legend><p class="hint">The agent may pass a conversation to these agents without asking. Each uses its own model connection and tools, and sees the conversation.</p>'+
+ others.map(o=>'<label class="checklabel"><input type="checkbox" data-handoff="'+o.id+'" '+(a.handoffs.includes(o.id)?"checked":"")+'> '+esc(o.name)+(o.enabled?"":" (paused)")+'</label>').join("")+'</fieldset>':"")+
  '<label class="checklabel"><input type="checkbox" name="enabled" '+(a.enabled?"checked":"")+'> Active agent</label>'+
  '<div class="actions"><button class="button primary" type="submit">Save agent</button>'+(a.id?button("Delete","delete-agent","danger",'data-id="'+a.id+'"'):"")+'</div></form></main>';
 }
@@ -129,7 +133,7 @@ function chatScreen(){
  const loading=busy(), waiting=!loading&&status==="awaiting_approval";
  return '<div class="chat-layout"><div class="chat-header"><div class="inline"><div class="avatar">'+esc(a?.name[0]||"A")+'</div><div><strong>'+esc(a?.name||"Agent")+'</strong><div class="hint">'+esc(a?.model||"")+'</div></div></div>'+
  '<div class="actions">'+button("＋ New","new-chat","small") +button("Delete","delete-chat","small danger",'data-id="'+chatData.id+'"')+'</div></div>'+
- '<div class="chat-thread" aria-live="polite">'+(chatData.messages.length?chatData.messages.map(m=>'<article class="message '+esc(m.role)+'"><div class="avatar">'+(m.role==="user"?"U":esc(a?.name[0]||"A"))+'</div><div><div class="who">'+(m.role==="user"?"You":esc(a?.name||"Agent"))+'</div><div class="body">'+esc(m.content)+'</div>'+(m.tool_calls||[]).map(toolCard).join("")+'</div></article>').join(""):
+ '<div class="chat-thread" aria-live="polite">'+(chatData.messages.length?chatData.messages.map(m=>'<article class="message '+esc(m.role)+'"><div class="avatar">'+(m.role==="user"?"U":esc((m.agent_name||a?.name||"A")[0]))+'</div><div><div class="who">'+(m.role==="user"?"You":esc(m.agent_name||a?.name||"Agent"))+'</div><div class="body">'+esc(m.content)+'</div>'+(m.tool_calls||[]).map(toolCard).join("")+'</div></article>').join(""):
  '<div class="chat-empty"><div class="avatar">✦</div><h1>What can I help you with?</h1><p class="lede">Powered by '+esc(a?.model||"your configured model")+'. This conversation stays in your workspace.</p></div>')+
  (loading?'<article class="message"><div class="avatar">✦</div><div id="live-body" class="body'+(stream?.text?"":" muted")+'">'+esc(stream?.text||"Thinking…")+'</div></article>':"")+
  (!loading&&["error","cancelled","interrupted"].includes(status)?'<p class="run-note" role="status">'+esc(chatData.run.error||(status==="cancelled"?"Stopped.":"The response was interrupted."))+'</p>':"")+
@@ -140,7 +144,7 @@ function chatScreen(){
 }
 const CALL_LABEL={pending:"Needs your approval",approved:"Approved",executing:"Working…",done:"Done",error:"Failed",denied:"Not run",cancelled:"Stopped"};
 function toolCard(c){
- const label=(tools.find(t=>t.name===c.tool)||{}).label||c.tool, pending=c.status==="pending"&&!busy();
+ const label=(tools.find(t=>t.name===c.tool)||{}).label||(c.tool==="hand_off"?"Handoff":c.tool), pending=c.status==="pending"&&!busy();
  return '<div class="tool-card '+esc(c.status)+'"><div class="space"><strong>'+esc(label)+'</strong><span class="pill">'+esc(CALL_LABEL[c.status]||c.status)+'</span></div>'+
   Object.entries(c.arguments).map(([k,v])=>'<div class="hint">'+esc(k)+'</div><pre>'+esc(typeof v==="string"?v:JSON.stringify(v))+'</pre>').join("")+
   (c.note?'<p class="run-note">'+esc(c.note)+'</p>':"")+
@@ -210,11 +214,52 @@ function usersScreen(){
  '<div class="field"><label>Role</label><select name="role"><option value="member">Member</option><option value="admin">Administrator</option></select></div>'+
  '<button type="submit" class="button primary">Create account</button></form><p class="hint section">Share the temporary password securely. Members can change it after signing in.</p></section></div></main>';
 }
+const inboxLabel = () => "Notifications"+(inbox.unread?' <span class="pill">'+inbox.unread+'</span>':"");
+function watchInbox(){
+ clearTimeout(inboxTimer);
+ inboxTimer=setTimeout(async()=>{
+  if(!state.user)return;
+  try{inbox=await api("/api/notifications");const el=$("#inbox-button");if(el)el.innerHTML=inboxLabel();if(screen==="notifications")render();}catch{}
+  watchInbox();
+ },20000);
+}
+function inboxScreen(){
+ return '<main class="content"><div class="space"><div><p class="eyebrow">Notifications</p><h1>What needs you.</h1><p class="lede">Scheduled runs that failed or wait for approval. To get them elsewhere too, choose a connector in Settings.</p></div>'+
+ (inbox.unread?button("Mark all read","read-all"):"")+'</div>'+
+ (inbox.items.length?'<div class="panel">'+inbox.items.map(n=>'<div class="listrow"><div><strong>'+esc(n.title)+'</strong><p>'+esc(when(n.created_at))+(n.delivery==="failed"?" · Not delivered: "+esc(n.delivery_error):n.delivery==="pending"?" · Sending":n.delivery==="sent"?" · Sent":"")+'</p></div><div class="actions">'+(n.read?"":'<span class="pill">New</span>')+
+  (n.chat_id?button("Open","open-notification","small",'data-id="'+n.id+'"'):"")+'</div></div>').join("")+'</div>':'<div class="empty"><div class="big">✓</div><h2>All clear</h2></div>')+'</main>';
+}
+const KIND={webhook:"Webhook",slack:"Slack",discord:"Discord",email:"Email"};
+function connectorsPanel(){
+ return '<div class="panel section"><div class="space"><h3>Connectors</h3>'+button("＋ Add connector","create-connector","small")+'</div>'+
+ (connectors.length?connectors.map(c=>'<div class="listrow"><div><strong>'+esc(c.name)+'</strong><p>'+esc(KIND[c.kind])+' · '+esc(c.kind==="email"?c.config.to_addrs.join(", "):c.config.host)+(c.enabled?"":" · Off")+'</p></div><div class="actions">'+button("Send test","test-connector","small",'data-id="'+c.id+'"')+button("Edit","edit-connector","small",'data-id="'+c.id+'"')+'</div></div>').join(""):
+ '<p class="hint">Send notifications and approved agent messages to Slack, Discord, email or your own webhook.</p>')+'</div>';
+}
+function connectorEditor(){
+ const c=connectors.find(x=>x.id===editingConnector)||{name:"",kind:"slack",enabled:true,config:{}}, g=c.config, mail=c.kind==="email";
+ const field=(label,name,value,extra="")=>'<div class="field"><label for="c-'+name+'">'+label+'</label><input id="c-'+name+'" name="'+name+'" value="'+esc(value)+'" '+extra+'></div>';
+ return '<main class="content form-width"><div class="space"><div><p class="eyebrow">Connectors</p><h1>'+(c.id?"Edit connector":"Add a connector")+'</h1></div>'+button("Cancel","cancel-edit","small")+'</div>'+
+ '<form id="connector-form" class="panel">'+field("Name","name",c.name,'required minlength="2" maxlength="80" placeholder="Team channel"')+
+ '<div class="field"><label for="c-kind">Type</label><select id="c-kind" name="kind" '+(c.id?"disabled":"")+'>'+Object.entries(KIND).map(([k,l])=>'<option value="'+k+'" '+(k===c.kind?"selected":"")+'>'+l+'</option>').join("")+'</select></div>'+
+ '<div data-connector="web" '+(mail?"hidden":"")+'>'+field("Webhook URL"+(c.id?" (saved — leave blank to keep)":""),"url","",'type="url" autocomplete="off" placeholder="https://…"')+
+ '<div data-connector="webhook" '+(c.kind==="webhook"?"":"hidden")+'>'+field("Signing secret "+(g.signed?"(saved — leave blank to keep)":"(optional)"),"signing_secret","",'type="password" autocomplete="off"')+'</div></div>'+
+ '<div data-connector="email" '+(mail?"":"hidden")+'>'+field("Mail server","host",mail?g.host:"",'placeholder="smtp.example.com"')+field("Port","port",g.port||587,'type="number" min="1" max="65535"')+
+ '<div class="field"><label for="c-security">Security</label><select id="c-security" name="security">'+[["starttls","STARTTLS"],["tls","TLS"],["none","None (local server only)"]].map(([v,l])=>'<option value="'+v+'" '+(v===g.security?"selected":"")+'>'+l+'</option>').join("")+'</select></div>'+
+ field("User name","username",g.username||"",'autocomplete="off"')+field("Password"+(g.has_password?" (saved — leave blank to keep)":""),"password","",'type="password" autocomplete="new-password"')+
+ field("From","from_addr",g.from_addr||"",'type="email"')+field("To (separate with commas)","to_addrs",(g.to_addrs||[]).join(", "))+'</div>'+
+ '<p class="hint">Everyone can use this connector for their notifications. Agents need the “Send messages” tool, and ask before each message.</p>'+
+ '<label class="checklabel"><input type="checkbox" name="enabled" '+(c.enabled?"checked":"")+'> Active</label>'+
+ '<div class="actions"><button class="button primary" type="submit">Save connector</button>'+(c.id?button("Delete","delete-connector","danger",'type="button" data-id="'+c.id+'"'):"")+'</div></form></main>';
+}
 function settingsScreen(){
+ if(editingConnector!==null)return connectorEditor();
  return '<main class="content form-width"><p class="eyebrow">Settings</p><h1>'+(admin()?"Make the workspace yours.":"Your account.")+'</h1>'+
  (admin()?'<form id="settings-form" class="panel section"><h3>Appearance</h3><div class="field"><label>Workspace name</label><input name="site_name" value="'+brand()+'" required></div>'+
  '<div class="field"><label>Accent color</label><input type="color" name="accent_color" value="'+esc(state.branding.accent_color)+'" style="height:45px;padding:5px;max-width:130px"></div>'+
  '<button class="button primary" type="submit">Save settings</button></form>':"")+
+ (admin()?connectorsPanel():"")+
+ '<div class="panel section"><h3>Your notifications</h3><div class="field"><label for="notify-connector">Also send them to</label><select id="notify-connector"><option value="">Nowhere else</option>'+
+ connectors.filter(c=>c.enabled).map(c=>'<option value="'+c.id+'" '+(c.id===state.notify_connector_id?"selected":"")+'>'+esc(c.name)+' ('+KIND[c.kind]+')</option>').join("")+'</select><p class="hint">Others who can see that destination will see the names of your schedules.</p></div></div>'+
  '<div class="panel section"><h3>Change your password</h3><form id="password-form"><div class="field"><label>Current password</label><input type="password" name="old_password" required></div>'+
  '<div class="field"><label>New password (12+ characters)</label><input type="password" name="new_password" required minlength="12"></div><button class="button" type="submit">Update password</button></form></div>'+
  (admin()?'<div class="panel section"><h3>Recent activity</h3>'+(audits.length?audits.slice(0,12).map(a=>'<div class="listrow"><div><strong>'+esc(a.action)+'</strong><p>'+esc(a.created_at)+' · '+esc(a.details)+'</p></div></div>').join(""):'<p class="hint">Open this tab to load the audit log.</p>')+'</div>':"")+'</main>';
@@ -272,7 +317,7 @@ async function startAgent(id){
 }
 document.addEventListener("click",async event=>{
  const screenEl=event.target.closest("[data-screen]");
- if(screenEl){screen=screenEl.dataset.screen;editId=null;editingProvider=null;editingSchedule=null;if(screen==="schedules"){render();loadSchedules().catch(e=>toast(e.message,true));return;}if(screen==="chat"){chatData=null;chatId=null;}if(screen==="files"){try{files=await api("/api/files")}catch(e){toast(e.message,true)}}if(screen==="settings"&&admin()){try{audits=await api("/api/audit")}catch(e){toast(e.message,true)}}render();return;}
+ if(screenEl){screen=screenEl.dataset.screen;editId=null;editingProvider=null;editingSchedule=null;editingConnector=null;if(screen==="notifications"){try{inbox=await api("/api/notifications")}catch(e){toast(e.message,true)}}if(screen==="schedules"){render();loadSchedules().catch(e=>toast(e.message,true));return;}if(screen==="chat"){chatData=null;chatId=null;}if(screen==="files"){try{files=await api("/api/files")}catch(e){toast(e.message,true)}}if(screen==="settings"&&admin()){try{audits=await api("/api/audit")}catch(e){toast(e.message,true)}}render();return;}
  const chatEl=event.target.closest("[data-chat]");
  if(chatEl){try{await enterChat(Number(chatEl.dataset.chat))}catch(e){toast(e.message,true)}return;}
  const btn=event.target.closest("[data-action]");
@@ -294,7 +339,13 @@ document.addEventListener("click",async event=>{
    case "edit-agent":editId=id;discovered=[];render();break;
    case "add-provider":editingProvider=0;render();break;
    case "edit-provider":editingProvider=id;render();break;
-   case "cancel-edit":editingSchedule=null;editId=null;editingProvider=null;render();break;
+   case "cancel-edit":editingConnector=null;editingSchedule=null;editId=null;editingProvider=null;render();break;
+   case "read-all":await api("/api/notifications/read",{method:"POST",body:"{}"});inbox=await api("/api/notifications");render();break;
+   case "open-notification":{const n=inbox.items.find(x=>x.id===id);await api("/api/notifications/read",{method:"POST",body:JSON.stringify({ids:[id]})});inbox=await api("/api/notifications");await enterChat(n.chat_id);break;}
+   case "create-connector":editingConnector=0;render();break;
+   case "edit-connector":editingConnector=id;render();break;
+   case "test-connector":btn.disabled=true;try{await api("/api/connectors/"+id+"/test",{method:"POST"});toast("Test message sent");}finally{btn.disabled=false;}break;
+   case "delete-connector":if(confirm("Delete this connector? Notifications sent through it will stop.")){await api("/api/connectors/"+id,{method:"DELETE"});editingConnector=null;await refresh();}break;
    case "create-schedule":editingSchedule=0;render();break;
    case "edit-schedule":editingSchedule=id;render();break;
    case "run-schedule":await api("/api/schedules/"+id+"/run",{method:"POST"});toast("Run queued");await loadSchedules();break;
@@ -316,9 +367,9 @@ document.addEventListener("submit",async event=>{
  const submit=$('button[type="submit"]',form);if(submit)submit.disabled=true;
  try{
   if(form.id==="auth-form"){
-   await api(state.claimed?"/api/login":"/api/bootstrap",{method:"POST",body:JSON.stringify(body)});screen="home";await refresh();
+   await api(state.claimed?"/api/login":"/api/bootstrap",{method:"POST",body:JSON.stringify(body)});screen="home";await refresh();await openLink();
   }else if(form.id==="agent-form"){
-   const payload={...body,provider_id:Number(body.provider_id),temperature:Number(body.temperature),tools:[...form.querySelectorAll("[data-tool]:checked")].map(x=>x.dataset.tool),enabled:form.elements.enabled.checked};
+   const payload={...body,provider_id:Number(body.provider_id),temperature:Number(body.temperature),tools:[...form.querySelectorAll("[data-tool]:checked")].map(x=>x.dataset.tool),handoffs:[...form.querySelectorAll("[data-handoff]:checked")].map(x=>Number(x.dataset.handoff)),enabled:form.elements.enabled.checked};
    await api(editId?"/api/agents/"+editId:"/api/agents",{method:editId?"PUT":"POST",body:JSON.stringify(payload)});
    editId=null;await refresh();toast("Agent saved");
   }else if(form.id==="provider-form"){
@@ -326,6 +377,10 @@ document.addEventListener("submit",async event=>{
    if(!payload.api_key && editingProvider)delete payload.api_key;
    await api(editingProvider?"/api/providers/"+editingProvider:"/api/providers",{method:editingProvider?"PUT":"POST",body:JSON.stringify(payload)});
    editingProvider=null;await refresh();toast("Model connection saved");
+  }else if(form.id==="connector-form"){
+   const payload={...body,kind:form.elements.kind.value,port:Number(body.port)||587,to_addrs:body.to_addrs.split(",").map(x=>x.trim()).filter(Boolean),enabled:form.elements.enabled.checked};
+   await api(editingConnector?"/api/connectors/"+editingConnector:"/api/connectors",{method:editingConnector?"PUT":"POST",body:JSON.stringify(payload)});
+   editingConnector=null;await refresh();toast("Connector saved");
   }else if(form.id==="schedule-form"){
    const interval=body.kind==="interval";
    const payload={name:body.name,agent_id:Number(body.agent_id),prompt:body.prompt,enabled:form.elements.enabled.checked,timezone:body.timezone.trim()||"UTC",
@@ -354,6 +409,8 @@ document.addEventListener("submit",async event=>{
 document.addEventListener("change",async event=>{
  const el=event.target;
  try{
+  if(el.id==="c-kind"){const show={web:el.value!=="email",webhook:el.value==="webhook",email:el.value==="email"};document.querySelectorAll("[data-connector]").forEach(x=>x.hidden=!show[x.dataset.connector]);}
+  if(el.id==="notify-connector"){const v=el.value?Number(el.value):null;await api("/api/profile/notifications",{method:"PUT",body:JSON.stringify({connector_id:v})});state.notify_connector_id=v;toast("Notifications updated");}
   if(el.id==="s-kind")document.querySelectorAll("[data-kind]").forEach(x=>x.hidden=x.dataset.kind!==el.value);
   if(el.id==="chat-picker"&&el.value)await enterChat(Number(el.value));
   if(el.id==="file-upload"){
@@ -372,4 +429,7 @@ document.addEventListener("change",async event=>{
 document.addEventListener("keydown",event=>{
  if(event.key==="Enter"&&!event.shiftKey&&!event.isComposing&&event.target.closest("#message-form textarea")&&matchMedia("(pointer:fine)").matches){event.preventDefault();event.target.form.requestSubmit();}
 });
-refresh().catch(e=>{toast(e.message,true);$("#root").innerHTML='<main class="loading">Unable to open workspace. Reload to retry.</main>'});
+// Links in notifications open their conversation.
+async function openLink(){const m=location.hash.match(/^#chat-(\d+)$/);if(m&&state.user){history.replaceState(null,"","/");await enterChat(Number(m[1])).catch(e=>toast(e.message,true));}}
+window.addEventListener("hashchange",openLink);
+refresh().then(openLink).catch(e=>{toast(e.message,true);$("#root").innerHTML='<main class="loading">Unable to open workspace. Reload to retry.</main>'});

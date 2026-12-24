@@ -17,8 +17,8 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select, func, delete, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from .db import SessionLocal, LOCK_BOOTSTRAP, exclusive, migrate, User, LoginSession, Provider, Agent, Chat, Message, Setting, Audit, AgentTool, Run, ToolCall, Schedule, ScheduleJob, now
-from . import runner, scheduler, tools
+from .db import SessionLocal, LOCK_BOOTSTRAP, exclusive, migrate, User, LoginSession, Provider, Agent, Chat, Message, Setting, Audit, AgentTool, Run, ToolCall, Schedule, ScheduleJob, AgentHandoff, Connector, Notification, NotifyPref, now
+from . import connectors, runner, scheduler, tools
 from .proxy import EdgeConfig, EdgeMiddleware
 from .security import decrypt, encrypt, hash_password, valid_password, new_session, token_hash
 
@@ -29,12 +29,12 @@ EDGE = EdgeConfig.from_env()  # Invalid proxy settings stop startup.
 async def lifespan(_):
     migrate()
     runner.recover()
-    ticking = asyncio.create_task(scheduler.loop())
+    background = [asyncio.create_task(scheduler.loop()), asyncio.create_task(scheduler.deliver_loop())]
     yield
-    ticking.cancel()
+    for task in background: task.cancel()
     await runner.shutdown()
 
-app = FastAPI(title="MallardBot", version="0.3.0", lifespan=lifespan, docs_url=None, redoc_url=None)
+app = FastAPI(title="MallardBot", version="0.4.0", lifespan=lifespan, docs_url=None, redoc_url=None)
 app.add_middleware(EdgeMiddleware, config=EDGE)
 STATIC = os.path.join(os.path.dirname(__file__), "..", "static")
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -60,6 +60,7 @@ class AgentPayload(BaseModel):
     temperature: float = Field(default=0.7, ge=0, le=2)
     enabled: bool = True
     tools: list[str] | None = Field(default=None, max_length=50)  # None leaves existing grants unchanged
+    handoffs: list[int] | None = Field(default=None, max_length=50)  # Agents this one may hand off to; None leaves them unchanged
 
 class DecisionPayload(BaseModel):
     approve: bool
@@ -96,6 +97,27 @@ class SchedulePayload(BaseModel):
         except (ValueError, KeyError, OSError):
             raise ValueError("Unknown time zone")
         return self
+
+class ConnectorPayload(BaseModel):
+    """Leave url, signing_secret or password empty when updating to keep the saved value."""
+    name: str = Field(min_length=2, max_length=80)
+    kind: str = Field(pattern=r"^(webhook|slack|discord|email)$")
+    enabled: bool = True
+    url: str = Field(default="", max_length=2000)
+    signing_secret: str = Field(default="", max_length=500)
+    host: str = Field(default="", max_length=253, pattern=r"^[A-Za-z0-9.:-]*$")
+    port: int = Field(default=587, ge=1, le=65535)
+    security: str = Field(default="starttls", pattern=r"^(starttls|tls|none)$")
+    username: str = Field(default="", max_length=320)
+    password: str = Field(default="", max_length=500)
+    from_addr: str = Field(default="", max_length=320)
+    to_addrs: list[str] = Field(default=[], max_length=20)
+
+class NotifyPayload(BaseModel):
+    connector_id: int | None
+
+class ReadPayload(BaseModel):
+    ids: list[int] | None = Field(default=None, max_length=200)  # None marks everything read
 
 class SettingsPayload(BaseModel):
     site_name: str = Field(min_length=2, max_length=80)
@@ -164,8 +186,14 @@ def grants(db):
         result[g.agent_id].append(g.tool)
     return result
 
-def agent_json(a, granted=()):
-    return {"id": a.id, "tools": list(granted), "name": a.name, "description": a.description, "instructions": a.instructions, "model": a.model, "provider_id": a.provider_id, "temperature": a.temperature, "enabled": a.enabled}
+def handoff_ids(db):
+    result = defaultdict(list)
+    for h in db.scalars(select(AgentHandoff).order_by(AgentHandoff.target_id)):
+        result[h.agent_id].append(h.target_id)
+    return result
+
+def agent_json(a, granted=(), handoffs=()):
+    return {"id": a.id, "tools": list(granted), "handoffs": list(handoffs), "name": a.name, "description": a.description, "instructions": a.instructions, "model": a.model, "provider_id": a.provider_id, "temperature": a.temperature, "enabled": a.enabled}
 
 def validate_endpoint(url):
     u = urlparse(url)
@@ -211,8 +239,10 @@ def state(request: Request, db: Session = Depends(db_session)):
         if user and user.enabled:
             base["user"] = user_json(user)
             base["csrf"] = sess.csrf_token
-            granted = grants(db)
-            base["agents"] = [agent_json(a, granted[a.id]) for a in db.scalars(select(Agent).where(Agent.enabled == True).order_by(Agent.id)).all()]
+            granted, targets = grants(db), handoff_ids(db)
+            pref = db.get(NotifyPref, user.id)
+            base["notify_connector_id"] = pref.connector_id if pref else None
+            base["agents"] = [agent_json(a, granted[a.id], targets[a.id]) for a in db.scalars(select(Agent).where(Agent.enabled == True).order_by(Agent.id)).all()]
             base["chats"] = chat_list(db, user)
     return base
 
@@ -320,8 +350,8 @@ async def models(provider_id: int, auth=Depends(current_auth), db: Session = Dep
 
 @app.get("/api/agents")
 def get_agents(auth=Depends(current_auth), db: Session = Depends(db_session)):
-    granted = grants(db)
-    return [agent_json(a, granted[a.id]) for a in db.scalars(select(Agent).order_by(Agent.id)).all()]
+    granted, targets = grants(db), handoff_ids(db)
+    return [agent_json(a, granted[a.id], targets[a.id]) for a in db.scalars(select(Agent).order_by(Agent.id)).all()]
 
 @app.get("/api/tools")
 def get_tools(auth=Depends(current_auth)):
@@ -336,23 +366,33 @@ def set_grants(db, actor, agent_id, names):
     db.flush()
     return db.scalars(select(AgentTool.tool).where(AgentTool.agent_id == agent_id).order_by(AgentTool.tool)).all()
 
+def set_handoffs(db, actor, agent_id, targets):
+    if targets is not None:
+        targets = sorted(set(targets) - {agent_id})
+        if len(db.scalars(select(Agent.id).where(Agent.id.in_(targets))).all()) != len(targets): fail(422, "Unknown handoff agent")
+        db.execute(delete(AgentHandoff).where(AgentHandoff.agent_id == agent_id))
+        for t in targets: db.add(AgentHandoff(agent_id=agent_id, target_id=t))
+        audit(db, actor, "agent.handoffs.set", f"agent={agent_id} targets={','.join(map(str, targets)) or 'none'}")
+    db.flush()
+    return db.scalars(select(AgentHandoff.target_id).where(AgentHandoff.agent_id == agent_id).order_by(AgentHandoff.target_id)).all()
+
 @app.post("/api/agents", status_code=201)
 def create_agent(payload: AgentPayload, auth=Depends(auth_admin), db: Session = Depends(db_session)):
     if not db.get(Provider, payload.provider_id): fail(422, "Provider not found")
-    a = Agent(**payload.model_dump(exclude={"tools"}))
-    db.add(a); db.flush(); granted = set_grants(db, auth[0].id, a.id, payload.tools)
+    a = Agent(**payload.model_dump(exclude={"tools", "handoffs"}))
+    db.add(a); db.flush(); granted = set_grants(db, auth[0].id, a.id, payload.tools); targets = set_handoffs(db, auth[0].id, a.id, payload.handoffs)
     audit(db, auth[0].id, "agent.created", str(a.id)); db.commit()
-    return agent_json(a, granted)
+    return agent_json(a, granted, targets)
 
 @app.put("/api/agents/{agent_id}")
 def update_agent(agent_id: int, payload: AgentPayload, auth=Depends(auth_admin), db: Session = Depends(db_session)):
     a = db.get(Agent, agent_id)
     if not a: fail(404, "Agent not found")
     if not db.get(Provider, payload.provider_id): fail(422, "Provider not found")
-    for k,v in payload.model_dump(exclude={"tools"}).items(): setattr(a,k,v)
-    granted = set_grants(db, auth[0].id, a.id, payload.tools)
+    for k,v in payload.model_dump(exclude={"tools", "handoffs"}).items(): setattr(a,k,v)
+    granted = set_grants(db, auth[0].id, a.id, payload.tools); targets = set_handoffs(db, auth[0].id, a.id, payload.handoffs)
     audit(db, auth[0].id, "agent.updated", str(a.id)); db.commit()
-    return agent_json(a, granted)
+    return agent_json(a, granted, targets)
 
 @app.delete("/api/agents/{agent_id}")
 def delete_agent(agent_id: int, auth=Depends(auth_admin), db: Session = Depends(db_session)):
@@ -363,6 +403,7 @@ def delete_agent(agent_id: int, auth=Depends(auth_admin), db: Session = Depends(
     if db.scalar(select(func.count(Schedule.id)).where(Schedule.agent_id == a.id)):
         fail(409, "Agent is used by a schedule. Disable it instead.")
     db.execute(delete(AgentTool).where(AgentTool.agent_id == a.id))
+    db.execute(delete(AgentHandoff).where((AgentHandoff.agent_id == a.id) | (AgentHandoff.target_id == a.id)))
     db.delete(a); audit(db, auth[0].id, "agent.deleted", str(agent_id)); db.commit()
     return {"ok": True}
 
@@ -406,7 +447,7 @@ def read_chat(chat_id: int, auth=Depends(current_auth), db: Session = Depends(db
     run = last_run(db, c.id)
     return {"id": c.id, "title": c.title, "agent_id": c.agent_id,
             "run": {"status": run.status, "error": run.error} if run else None,
-            "messages": [{"id": m.id, "role": m.role, "content": m.content, "tool_calls": calls[m.id]} for m in messages]}
+            "messages": [{"id": m.id, "role": m.role, "content": m.content, "agent_name": m.agent_name, "tool_calls": calls[m.id]} for m in messages]}
 
 @app.delete("/api/chats/{chat_id}")
 async def delete_chat(chat_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
@@ -575,6 +616,103 @@ async def delete_schedule(schedule_id: int, auth=Depends(current_auth), db: Sess
     audit(db, auth[0].id, "schedule.deleted", f"schedule={s.id}")
     await scheduler.remove(db, s)
     return {"ok": True}
+
+def connector_json(c, admin):
+    return {"id": c.id, "name": c.name, "kind": c.kind, "enabled": c.enabled, **({"config": json.loads(c.config)} if admin else {})}
+
+def apply_connector(c, p):
+    saved, old = json.loads(decrypt(c.encrypted_secret or "") or "{}"), json.loads(c.config or "{}")
+    if p.kind == "email":
+        if not p.host or not connectors.ADDRESS.fullmatch(p.from_addr) or not p.to_addrs or not all(connectors.ADDRESS.fullmatch(a) for a in p.to_addrs):
+            fail(422, "Email needs a mail server, a sender and at least one valid recipient")
+        if p.username and p.security == "none": fail(422, "Use STARTTLS or TLS when signing in to a mail server")
+        config = {k: getattr(p, k) for k in ("host", "port", "security", "username", "from_addr", "to_addrs")}
+        # A saved password is only reused with the server and account it was entered for.
+        same = all(old.get(k) == config[k] for k in ("host", "port", "security", "username"))
+        password = p.password or (saved.get("password", "") if same else "")
+        if p.username and not password: fail(422, "Enter the mail server password")
+        config["has_password"], secret = bool(password), {"password": password}
+    else:
+        url = p.url or saved.get("url", "")
+        try:
+            parsed, host = connectors.parse_url(url)
+        except tools.ToolError as exc:
+            fail(422, str(exc))
+        if p.kind != "webhook" and parsed.scheme != "https": fail(422, "Slack and Discord addresses use https")
+        signing = p.signing_secret or (saved.get("signing_secret", "") if url == saved.get("url") else "")
+        config, secret = {"host": host, "signed": bool(signing)}, {"url": url, "signing_secret": signing}
+    c.name, c.kind, c.enabled, c.config, c.encrypted_secret = p.name, p.kind, p.enabled, json.dumps(config), encrypt(json.dumps(secret))
+
+def save_connector(db, c, actor, action):
+    try:
+        db.add(c); db.flush()
+    except IntegrityError:
+        db.rollback()
+        fail(409, "A connector with that name already exists")
+    audit(db, actor, action, f"connector={c.id} kind={c.kind}"); db.commit()
+    return connector_json(c, True)
+
+def find_connector(db, connector_id):
+    c = db.get(Connector, connector_id)
+    if not c: fail(404, "Connector not found")
+    return c
+
+@app.get("/api/connectors")
+def get_connectors(auth=Depends(current_auth), db: Session = Depends(db_session)):
+    return [connector_json(c, auth[0].role in ("owner", "admin")) for c in db.scalars(select(Connector).order_by(Connector.id))]
+
+@app.post("/api/connectors", status_code=201)
+def create_connector(payload: ConnectorPayload, auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    c = Connector()
+    apply_connector(c, payload)
+    return save_connector(db, c, auth[0].id, "connector.created")
+
+@app.put("/api/connectors/{connector_id}")
+def update_connector(connector_id: int, payload: ConnectorPayload, auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    c = find_connector(db, connector_id)
+    if c.kind != payload.kind: fail(422, "Create a new connector to change its type")
+    with db.no_autoflush: apply_connector(c, payload)
+    return save_connector(db, c, auth[0].id, "connector.updated")
+
+@app.delete("/api/connectors/{connector_id}")
+def delete_connector(connector_id: int, auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    db.delete(find_connector(db, connector_id))
+    audit(db, auth[0].id, "connector.deleted", f"connector={connector_id}"); db.commit()
+    return {"ok": True}
+
+@app.post("/api/connectors/{connector_id}/test")
+async def test_connector(connector_id: int, auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    c = find_connector(db, connector_id)
+    audit(db, auth[0].id, "connector.tested", f"connector={c.id}"); db.commit()
+    try:
+        await connectors.send(c, "MallardBot test", "This connector works.")
+    except tools.ToolError as exc:
+        fail(502, str(exc))
+    return {"ok": True}
+
+@app.get("/api/notifications")
+def get_notifications(auth=Depends(current_auth), db: Session = Depends(db_session)):
+    mine = Notification.user_id == auth[0].id
+    return {"unread": db.scalar(select(func.count(Notification.id)).where(mine, Notification.read == False)),
+            "items": [{"id": n.id, "kind": n.kind, "title": n.title, "chat_id": n.chat_id, "read": n.read, "created_at": utc(n.created_at),
+                       "delivery": n.delivery, "delivery_error": n.delivery_error} for n in db.scalars(select(Notification).where(mine).order_by(Notification.id.desc()).limit(50))]}
+
+@app.post("/api/notifications/read")
+def read_notifications(payload: ReadPayload, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    query = update(Notification).where(Notification.user_id == auth[0].id)
+    db.execute(query.where(Notification.id.in_(payload.ids)).values(read=True) if payload.ids is not None else query.values(read=True))
+    db.commit()
+    return {"ok": True}
+
+@app.put("/api/profile/notifications")
+def set_notify(payload: NotifyPayload, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    db.execute(delete(NotifyPref).where(NotifyPref.user_id == auth[0].id))
+    if payload.connector_id is not None:
+        c = db.get(Connector, payload.connector_id)
+        if not c or not c.enabled: fail(422, "Choose an active connector")
+        db.add(NotifyPref(user_id=auth[0].id, connector_id=c.id))
+    audit(db, auth[0].id, "profile.notifications", f"connector={payload.connector_id}"); db.commit()
+    return payload
 
 @app.get("/api/settings")
 def get_settings(auth=Depends(current_auth), db: Session = Depends(db_session)):

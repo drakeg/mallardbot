@@ -26,10 +26,11 @@ Acceptance: time-triggered actions are persisted, can be disabled and resume cor
 - [x] Alembic migrations adopting v0.1/v0.2 databases; PostgreSQL suite in CI
 - [x] Backup/restore command and trusted-proxy, host and origin validation
 - [x] Scheduler, idempotent queue, retry and status dashboard
-- [ ] Notify users of failed runs and pending approvals
-- [ ] Structured multi-agent handoffs
+- [x] Notify users of failed runs and pending approvals
+- [x] Structured multi-agent handoffs
 - [ ] Telegram/Discord via official APIs, gated by credentials and policies
-- [ ] Email/webhook/MCP integrations
+- [x] Outbound email, webhook, Slack and Discord connectors (tested with local servers, not the live services)
+- [ ] MCP and inbound integrations
 
 ## Sprint 3 — Commercial pilot
 Acceptance: SMB can install, create users, connect private models, and complete a representative workflow without developer help.

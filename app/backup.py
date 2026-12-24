@@ -60,12 +60,16 @@ def valid_member(name):
         return True
     return parts[0] == "workspaces" and 3 <= len(parts) <= 8 and re.fullmatch(r"[0-9]{1,10}", parts[1]) and all(SEGMENT.fullmatch(p) for p in parts[2:])
 
+def row_secrets(table, row):
+    column = {"providers": "encrypted_key", "connectors": "encrypted_secret"}.get(table)
+    return [(f"{table[:-1]} '{row['name']}'", row[column])] if column and row[column] else []
+
 def check_secrets(key, secrets):
     for name, value in secrets:
         try:
             Fernet(key or b"").decrypt(value.encode())
         except (InvalidToken, ValueError):
-            raise BackupError(f"The encryption key does not open the saved API key for provider '{name}'. Restore the original encryption.key, or enter that API key again.")
+            raise BackupError(f"The encryption key does not open the saved secret for {name}. Restore the original encryption.key, or enter that secret again.")
 
 def create(out):
     files = {}
@@ -91,7 +95,7 @@ def create(out):
                     data = {k: v.isoformat() if isinstance(v, datetime) else v for k, v in row.items()}
                     rows.write(json.dumps([table.name, data]).encode() + b"\n")
                     counts[table.name] = counts.get(table.name, 0) + 1
-                    if table.name == "providers" and data["encrypted_key"]: secrets.append((data["name"], data["encrypted_key"]))
+                    secrets += row_secrets(table.name, data)
         key = KEY_PATH.read_bytes() if KEY_PATH.exists() else None
         check_secrets(key, secrets)
         size = rows.tell(); rows.seek(0)
@@ -141,7 +145,7 @@ def unpack(source, staging):
     except (tarfile.TarError, EOFError, OSError, ValueError, KeyError, TypeError) as exc:
         raise BackupError(f"The backup is incomplete or not a MallardBot backup ({type(exc).__name__}).")
     key = staging / KEY
-    secrets = [(r["name"], r["encrypted_key"]) for t, r in read_rows(staging) if t == "providers" and r["encrypted_key"]]
+    secrets = [s for t, r in read_rows(staging) for s in row_secrets(t, r)]
     check_secrets(key.read_bytes() if key.exists() else None, secrets)
     return manifest
 

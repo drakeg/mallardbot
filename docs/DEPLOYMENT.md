@@ -4,7 +4,7 @@
 |---|---|---|
 | `MALLARDBOT_BIND` | `0.0.0.0` | Compose only. `127.0.0.1` limits access to the Docker host. |
 | `MALLARDBOT_PORT` | `8098` | Compose only. Published port. |
-| `MALLARDBOT_PUBLIC_URL` | none | The one address users open, such as `https://ai.example.com`. Other host names and origins are refused, and an `https` address makes cookies Secure. |
+| `MALLARDBOT_PUBLIC_URL` | none | The one address users open, such as `https://ai.example.com`. Other host names and origins are refused, an `https` address makes cookies Secure, and notifications link to it. |
 | `MALLARDBOT_TRUSTED_PROXIES` | none | Comma-separated IPs or CIDR networks of your reverse proxies. `X-Forwarded-For` and `X-Forwarded-Proto` from anyone else are ignored. |
 | `MALLARDBOT_SECURE_COOKIE` | `0` | `1` always marks cookies Secure. Not needed with an `https` public URL. |
 | `DATABASE_URL` | SQLite in the data directory | For example `postgresql://user:password@host/name`. Percent-encode special characters in the password. |
