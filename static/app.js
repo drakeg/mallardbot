@@ -347,7 +347,7 @@ document.addEventListener("click",async event=>{
    case "create-agent":editId=0;discovered=[];render();break;
    case "edit-memory":{const data=await api("/api/agents/"+id+"/memory");memoryEdit={id,content:data.content};render();break;}
    case "cancel-memory":memoryEdit=null;render();break;
-   case "edit-agent":editId=id;discovered=[];render();break;
+   case "edit-agent":screen="agents";editId=id;discovered=[];render();break;
    case "add-provider":editingProvider=0;render();break;
    case "edit-provider":editingProvider=id;render();break;
    case "cancel-edit":editingConnector=null;editingSchedule=null;editId=null;editingProvider=null;render();break;
