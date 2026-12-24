@@ -99,3 +99,25 @@ def test_05_password_change_logout_session_revocation():
     assert client.get("/api/agents").status_code==401
     assert client.post("/api/login",json=OWNER).status_code==401
     assert client.post("/api/login",json={**OWNER,"password":"new-safe-password-8765"}).status_code==200
+
+
+def test_06_model_discovery_diagnostics(monkeypatch):
+    import httpx
+    from app import main
+    class FakeClient:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def get(self, *args, **kwargs):
+            if isinstance(self.result, Exception): raise self.result
+            return self.result
+    fake = FakeClient()
+    monkeypatch.setattr(main.httpx, "AsyncClient", lambda **kwargs: fake)
+    url = "/api/providers/1/models"
+    for status, data, expected in [(401, {}, "credentials"), (404, {}, "manually"), (200, [], "unsupported"), (200, {"data": None}, "unsupported")]:
+        fake.result = httpx.Response(status, json=data, request=httpx.Request("GET", "http://localhost"))
+        r = client.get(url)
+        assert r.status_code == 502 and expected in r.json()["detail"]
+    fake.result = httpx.ReadTimeout("timeout")
+    assert "timed out" in client.get(url).json()["detail"]
+    fake.result = httpx.Response(200, json={"data": [{"id": "b"}, {"id": "a"}, {"id": "a"}, {"id": " "}, None]}, request=httpx.Request("GET", "http://localhost"))
+    assert client.get(url).json() == {"models": ["a", "b"]}

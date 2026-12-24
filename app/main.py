@@ -342,10 +342,18 @@ async def models(provider_id: int, auth=Depends(current_auth), db: Session = Dep
     try:
         async with httpx.AsyncClient(timeout=12, trust_env=False, follow_redirects=False) as client:
             r = await client.get(p.base_url + "/models", headers=headers)
+            if r.status_code in (401, 403):
+                fail(502, "Model server rejected credentials. Check the saved API key.")
+            if r.status_code in (404, 405, 501):
+                fail(502, "Model listing is not supported. Enter the model identifier manually.")
             r.raise_for_status()
             data = r.json()
-            return {"models": sorted([m["id"] for m in data.get("data", []) if isinstance(m, dict) and isinstance(m.get("id"), str)])}
-    except (httpx.HTTPError, ValueError, KeyError):
+            if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+                fail(502, "Model server returned an unsupported model list. Enter the model identifier manually.")
+            return {"models": sorted({m["id"] for m in data["data"] if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"].strip()})}
+    except httpx.TimeoutException:
+        fail(502, "Model server timed out. Check its load and network connection, then retry.")
+    except (httpx.HTTPError, ValueError):
         fail(502, "Model server unavailable. Confirm its address and that it is running.")
 
 @app.get("/api/agents")

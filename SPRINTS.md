@@ -38,3 +38,8 @@ Acceptance: SMB can install, create users, connect private models, and complete 
 - [ ] Backup/restore from the browser (command line done, portable between SQLite and PostgreSQL)
 - [ ] Customer interview, priced pilot, onboarding and support workflow
 - [ ] Observability, threat model, accessibility and releases
+
+### Sprint 3 increment — Provider reliability
+- [x] Distinguish authentication, timeout, unsupported listing and malformed response errors.
+- [x] Deduplicate model IDs and identify the tested provider in the UI.
+- [ ] Validate live tool calling and browser deployment.
