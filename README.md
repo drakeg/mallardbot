@@ -109,7 +109,7 @@ python -m playwright install chromium
 python scripts/browser_smoke.py  # isolated app + scripted model server
 # Against a real model:
 MALLARDBOT_E2E_URL=http://127.0.0.1:11434/v1 MALLARDBOT_E2E_MODEL=qwen3:4b python scripts/browser_smoke.py
-scripts/docker_smoke.sh  # HTTPS + PostgreSQL deployment, then restore; needs ports 80 and 443
+scripts/docker_smoke.sh  # HTTPS + PostgreSQL deployment, then restore; needs test ports 18080, 18443 and 18099
 ```
 
 Change your password under Settings; previous sessions are revoked. Users are created or disabled in Team by an owner or delegated administrator.

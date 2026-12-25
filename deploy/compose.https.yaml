@@ -13,8 +13,8 @@ services:
     restart: unless-stopped
     command: caddy reverse-proxy --from "https://${MALLARDBOT_DOMAIN}" --to mallardbot:8080
     ports:
-      - "80:80"
-      - "443:443"
+      - "${MALLARDBOT_HTTP_PORT:-80}:80"
+      - "${MALLARDBOT_HTTPS_PORT:-443}:${MALLARDBOT_HTTPS_PORT:-443}"
     volumes:
       - caddy-data:/data
     networks:
