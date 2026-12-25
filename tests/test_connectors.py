@@ -166,3 +166,19 @@ def test_failed_delivery_retries_across_restart_then_stops(env):
     until(lambda: item()["delivery"] == "failed")
     env.owner.call("DELETE", f"/api/connectors/{c['id']}")
     assert env.mate.call("GET", "/api/state")["notify_connector_id"] is None
+
+
+def test_workspace_approval_does_not_follow_handoff(env):
+    writer = env.agent(name="Scoped Writer", tools=["write_file"])
+    front = env.agent(name="Scoped Front", handoffs=[writer["id"]], tools=["write_file"])
+    o = env.owner
+    chat = o.chat(front["id"])
+    o.send(chat, tool("write_file", path="handoff-scope.txt", content="x"))
+    call = o.calls(chat)[0]
+    o.call("POST", f"/api/tool-calls/{call['id']}/decision", json={"approve": True, "allow_workspace": True})
+    o.run(f"/api/chats/{chat}/resume")
+    assert o.read(chat)["workspace_auto_tools"] == ["write_file"]
+    o.send(chat, tool("hand_off", agent="Scoped Writer", task="Continue"))
+    assert o.read(chat)["workspace_auto_tools"] == []
+    assert o.send(chat, tool("write_file", path="handoff-scope.txt", content="y"))[-1]["status"] == "awaiting_approval"
+    o.call("POST", f"/api/chats/{chat}/cancel")

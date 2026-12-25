@@ -1,6 +1,7 @@
 """MallardBot: model-independent, self-hosted multi-agent assistant."""
 import ipaddress
 import asyncio
+import difflib
 import json
 import os
 import time
@@ -65,6 +66,7 @@ class AgentPayload(BaseModel):
 
 class DecisionPayload(BaseModel):
     approve: bool
+    allow_workspace: bool = False
 
 class FilePayload(BaseModel):
     path: str = Field(min_length=1, max_length=300)
@@ -423,6 +425,7 @@ def update_agent(agent_id: int, payload: AgentPayload, auth=Depends(auth_admin),
     if not a: fail(404, "Agent not found")
     if not db.get(Provider, payload.provider_id): fail(422, "Provider not found")
     for k,v in payload.model_dump(exclude={"tools", "handoffs"}, exclude_none=True).items(): setattr(a,k,v)
+    db.execute(update(Chat).where(Chat.agent_id == a.id).values(workspace_auto_tools=""))  # Agent/model changes require fresh consent.
     granted = set_grants(db, auth[0].id, a.id, payload.tools); targets = set_handoffs(db, auth[0].id, a.id, payload.handoffs)
     audit(db, auth[0].id, "agent.updated", str(a.id)); db.commit()
     return agent_json(a, granted, targets)
@@ -462,15 +465,40 @@ def last_run(db, chat_id):
 
 def call_json(t, user_id):
     arguments = json.loads(t.arguments)
-    note = ""
-    if t.status == "pending" and t.tool == "write_file":
+    note, preview = "", ""
+    if t.tool == "write_file":
+        note = "Create or replace a text file in your private workspace."
+        if t.status == "pending":
+            try:
+                target = tools.safe_path(user_id, arguments["path"])
+                new = arguments["content"]
+                if target.exists():
+                    note = f"This replaces an existing file. Proposed size: {len(new.encode('utf-8')):,} bytes."
+                    old = tools.read_file(user_id, arguments["path"])
+                    if len(old) + len(new) <= 100_000 and old.count("\n") + new.count("\n") <= 5000:
+                        diff = "\n".join(difflib.unified_diff(old.splitlines(), new.splitlines(), fromfile="Current file", tofile="Proposed file", lineterm=""))
+                        preview = diff[:12000] + ("\n… diff truncated; see full proposed content above." if len(diff) > 12000 else "") if diff else "No textual changes."
+                    else:
+                        preview = "File too large for a diff preview. Review the full proposed content."
+                else:
+                    note = f"Creates a new file in your private workspace ({len(new.encode('utf-8')):,} bytes)."
+            except (tools.ToolError, KeyError, OSError, UnicodeError, TypeError):
+                preview = "Cannot preview this path or file. Review the proposed arguments."
+    if t.tool == "git_clone":
+        note = "Downloads a public repository into your private workspace. No code is run."
         try:
-            if tools.safe_path(user_id, arguments["path"]).exists(): note = "This replaces an existing file."
-        except tools.ToolError:
-            pass
-    if t.status == "pending" and t.tool == "git_clone": note = "Downloads a public repository into your private workspace. No code is run."
-    if t.status == "pending" and t.tool == "git_remove": note = "Permanently deletes this local clone and any local changes."
-    return {"id": t.id, "tool": t.tool, "arguments": arguments, "status": t.status, "result": t.result, "note": note}
+            canonical, destination = tools.repo_location(arguments["url"])
+            note += f" Source: {canonical}. Destination: {destination}. Shallow default-branch clone, no submodules; existing folders are never overwritten."
+        except (tools.ToolError, KeyError, TypeError):
+            note += " Invalid or unsupported repository URL."
+    if t.tool == "git_remove": note = "Permanently deletes this local clone and any local changes. The remote repository is unchanged."
+    if t.tool == "fetch_url": note = "Makes an external web request to the exact URL shown. Review the URL for sensitive information."
+    if t.tool == "send_message": note = "Sends the exact subject and message below to the configured external destination. This cannot be undone."
+    if t.tool == "read_file": note = "Reads a text file from your private workspace; does not modify it."
+    if t.tool == "list_files": note = "Lists files in your private workspace; does not modify them."
+    return {"id": t.id, "tool": t.tool, "arguments": arguments, "status": t.status, "result": t.result,
+            "note": note, "preview": preview, "scope_approved": t.scope_approved,
+            "can_allow_workspace": t.tool in tools.WORKSPACE_AUTO_TOOLS}
 
 @app.get("/api/chats/{chat_id}")
 def read_chat(chat_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
@@ -481,6 +509,7 @@ def read_chat(chat_id: int, auth=Depends(current_auth), db: Session = Depends(db
         calls[t.message_id].append(call_json(t, auth[0].id))
     run = last_run(db, c.id)
     return {"id": c.id, "title": c.title, "agent_id": c.agent_id,
+            "workspace_auto_tools": sorted(runner.scoped_tools(c)),
             "run": {"status": run.status, "error": run.error} if run else None,
             "messages": [{"id": m.id, "role": m.role, "content": m.content, "agent_name": m.agent_name, "tool_calls": calls[m.id]} for m in messages]}
 
@@ -542,7 +571,25 @@ async def cancel_run(chat_id: int, auth=Depends(current_auth), db: Session = Dep
 async def decide_tool_call(call_id: int, payload: DecisionPayload, auth=Depends(current_auth), db: Session = Depends(db_session)):
     call = db.get(ToolCall, call_id)
     if not call: fail(404, "Request not found")
-    own_chat(db, call.chat_id, auth[0].id)
+    c = own_chat(db, call.chat_id, auth[0].id)
+    if payload.allow_workspace:
+        if not payload.approve or call.tool not in tools.WORKSPACE_AUTO_TOOLS:
+            fail(422, "Only workspace clone and write requests support conversation approval")
+        allowed = tools.WORKSPACE_AUTO_TOOLS.intersection(runner._granted(db, c.agent_id))
+        if call.tool not in allowed: fail(409, "This tool is no longer granted")
+        if call.status != "pending": fail(409, "This request was already decided")
+        run = last_run(db, c.id)
+        if not run or run.id != call.run_id or run.status != "awaiting_approval":
+            fail(409, "This conversation is not waiting for approval")
+        c.workspace_auto_tools = ",".join(sorted(allowed))
+        # Approve all eligible pending requests from this run, not other action types.
+        pending = db.scalars(select(ToolCall).where(ToolCall.run_id == run.id, ToolCall.status == "pending", ToolCall.tool.in_(allowed))).all()
+        for item in pending:
+            item.status, item.scope_approved = "approved", True
+            audit(db, auth[0].id, "tool.scope_approved", f"{item.tool} call={item.id} chat={c.id}")
+        audit(db, auth[0].id, "chat.workspace_allowed", f"chat={c.id} tools={c.workspace_auto_tools}")
+        db.commit()
+        return {"remaining": db.scalar(select(func.count(ToolCall.id)).where(ToolCall.run_id == run.id, ToolCall.status == "pending"))}
     values = {"status": "approved"} if payload.approve else {"status": "denied", "result": "The user denied this action."}
     # Conditional update: a request can be decided exactly once.
     if not db.execute(update(ToolCall).where(ToolCall.id == call_id, ToolCall.status == "pending").values(**values)).rowcount:
@@ -550,6 +597,19 @@ async def decide_tool_call(call_id: int, payload: DecisionPayload, auth=Depends(
     audit(db, auth[0].id, "tool.approved" if payload.approve else "tool.denied", f"{call.tool} call={call_id} chat={call.chat_id}")
     db.commit()
     return {"remaining": db.scalar(select(func.count(ToolCall.id)).where(ToolCall.run_id == call.run_id, ToolCall.status == "pending"))}
+
+@app.post("/api/chats/{chat_id}/workspace-approval/revoke")
+async def revoke_workspace_approval(chat_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    c = own_chat(db, chat_id, auth[0].id)
+    run = last_run(db, c.id)
+    if run and run.status == "running": fail(409, "Stop or wait for the active response before revoking")
+    c.workspace_auto_tools = ""
+    if run and run.status == "awaiting_approval":
+        db.execute(update(ToolCall).where(ToolCall.run_id == run.id, ToolCall.scope_approved == True,
+            ToolCall.status == "approved").values(status="pending", scope_approved=False))
+    audit(db, auth[0].id, "chat.workspace_revoked", f"chat={c.id}")
+    db.commit()
+    return {"ok": True}
 
 @app.post("/api/chats/{chat_id}/resume")
 async def resume_run(chat_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):

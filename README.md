@@ -22,7 +22,7 @@ Your agents. Your models. Your control.
 - Persistent private conversations with per-chat ownership checks and model request routing
 - Streaming responses with stop, retry and regenerate; a response keeps running if you close the tab
 - Agent tools, off by default: current time, list/read/write workspace files, clone public GitHub repositories, fetch public web pages
-- Per-call approval for file writes and web requests, recorded in the audit log
+- Detailed action previews, per-call or conversation-scoped workspace approvals, recorded in the audit log
 - Schedules: run an agent at set times or intervals, with retries, catch-up after downtime and a run history
 - Handoffs: an agent can pass a conversation to other agents an administrator chose
 - Notifications for failed runs and pending approvals, in the app and through Slack, Discord, email or a webhook
@@ -60,9 +60,11 @@ Edit an agent to grant tools. An agent with no grants cannot use any, and the mo
 | Tool | Runs |
 |---|---|
 | Current time, list files, read files | Automatically, once granted |
-| Write files, clone/remove repositories, fetch web pages, send messages | Only after the chat's user approves that exact call |
+| Write files, clone repositories | Approve once or allow granted workspace actions for this conversation |
+| Remove repositories, fetch web pages, send messages | Only after the chat's user approves that exact call |
 
 - Files live in `/data/workspaces/<user id>`: Ordinary file tools support UTF-8 text up to 1 MB per file. Workspace capacity is 100 MB and 5,000 files per user, including Git metadata. They are not encrypted at rest.
+- **Allow for this chat** approves pending and future granted clone/write actions in that conversation until revoked. It can replace local files; review the exact path, content, and bounded diff before granting. Read/list tools already run without additional approval. Deletes, general web fetches and outbound messages always ask first. Approval scope is not shared across conversations or agent handoffs and is cleared when the agent is edited. Revoke from the chat banner when idle (or stop an active response first).
 - To clone a repository, open Agents → Edit / mascot → Tools, enable **Clone GitHub repositories**, **List workspace files** and **Read workspace files**, and save. Ask the agent to clone a public GitHub HTTPS URL, approve the tool call, then inspect the files. Clones are shallow default-branch checkouts under `repositories/owner/repo` in your persistent workspace. Existing folders are never overwritten. Private repos, arbitrary hosts, submodules, full history, and running repository code are not supported yet. Git metadata is hidden from file tools but included in backups. Enable Remove cloned repositories only if desired; it requires approval and permanently deletes the local clone.
 - URL fetching reaches public addresses on ports 80 and 443 only. Private, loopback and cloud-metadata addresses are blocked, and a redirect to another site needs a new approval. It connects directly and does not use an outbound proxy.
 - Granting both file reading and web fetching lets a model put file contents in a URL. Check the full address before approving.

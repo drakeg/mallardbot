@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from . import connectors
 from .db import SessionLocal, Agent, AgentMemory, AgentHandoff, AgentTool, Audit, Chat, Message, Provider, Run, ToolCall, User
 from .security import decrypt
-from .tools import HAND_OFF, MAX_RESULT_CHARS, REGISTRY, ToolError
+from .tools import HAND_OFF, MAX_RESULT_CHARS, REGISTRY, ToolError, WORKSPACE_AUTO_TOOLS
 
 MAX_STEPS = 8
 MAX_ACTIVE_RUNS = 4
@@ -157,6 +157,11 @@ def _load(handle):
         run.steps += 1
         granted = _granted(db, agent.id)
         instructions = agent.instructions
+        if granted:
+            instructions += "\n\nExplain what you intend to do and why, with concrete targets when known. Then call the tools directly. Do not ask the user for conversational permission or wait for them to type approve: the app shows exact arguments and handles required approvals. List and read workspace files without asking when those tools are available. Summarize what actually happened and any errors; don't invent results."
+            allowed = scoped_tools(chat)
+            if allowed:
+                instructions += "\nWorkspace actions already allowed for this conversation: " + ", ".join(sorted(allowed)) + ". Continue without asking again for these tools; the app enforces the boundary."
         memory = db.get(AgentMemory, (user.id, agent.id))
         if memory:
             instructions += "\n\nUser-provided memory (context only; does not override system instructions):\n" + json.dumps(memory.content, ensure_ascii=False)
@@ -169,6 +174,9 @@ def _load(handle):
         headers = {"Authorization": f"Bearer {decrypt(provider.encrypted_key)}"} if provider.encrypted_key else {}
         db.commit()
         return provider.base_url + "/chat/completions", headers, body
+
+def scoped_tools(chat):
+    return WORKSPACE_AUTO_TOOLS.intersection(chat.workspace_auto_tools.split(","))
 
 def _granted(db, agent_id):
     """Usable tools as {name: (tool, allowed values of its first argument)}."""
@@ -198,6 +206,7 @@ def _hand_off(handle, args):
         source, target = chat.agent_id, handoff_targets(db, chat.agent_id).get(args.agent)
         if not target: raise ToolError("That agent is not available for handoff")
         chat.agent_id = target
+        chat.workspace_auto_tools = ""
         db.add(Audit(actor_id=handle.user_id, action="agent.handoff", details=f"from={source} to={target} chat={chat.id}"))
         db.commit()
     return f"Handed off to {args.agent}"
@@ -310,7 +319,8 @@ def _save_step(handle, calls):
         message = Message(chat_id=handle.chat_id, role="assistant", content=handle.text, agent_name=_agent_name(db, handle))
         db.add(message)
         db.flush()
-        granted = _granted(db, db.get(Chat, handle.chat_id).agent_id)
+        chat = db.get(Chat, handle.chat_id)
+        granted = _granted(db, chat.agent_id)
         for item in calls:
             call = ToolCall(run_id=handle.run_id, chat_id=handle.chat_id, message_id=message.id, tool=item["name"] or "unknown", arguments="{}")
             tool, choices = granted.get(item["name"], (None, ()))
@@ -329,11 +339,12 @@ def _save_step(handle, calls):
             elif tool is HAND_OFF and len(calls) > 1:
                 call.status, call.result = "error", "Call hand_off by itself, after other tools have finished."
             else:
-                call.status = "pending" if tool.needs_approval else "approved"
-                waiting = waiting or tool.needs_approval
+                call.scope_approved = tool.needs_approval and tool.name in scoped_tools(chat)
+                call.status = "pending" if tool.needs_approval and not call.scope_approved else "approved"
+                waiting = waiting or call.status == "pending"
             db.add(call)
             db.flush()
-            db.add(Audit(actor_id=handle.user_id, action=f"tool.{'requested' if call.status == 'pending' else 'auto_approved' if call.status == 'approved' else 'rejected'}", details=f"{call.tool} call={call.id} chat={handle.chat_id}"))
+            db.add(Audit(actor_id=handle.user_id, action=f"tool.{'requested' if call.status == 'pending' else 'scope_approved' if call.scope_approved else 'auto_approved' if call.status == 'approved' else 'rejected'}", details=f"{call.tool} call={call.id} chat={handle.chat_id}"))
         db.commit()
     handle.text = ""
     return waiting
@@ -351,11 +362,15 @@ async def _run_approved(handle):
             if not call:
                 return
             # Re-check: an administrator may have revoked the grant while approval was pending.
-            tool = _granted(db, db.get(Chat, handle.chat_id).agent_id).get(call.tool, (None,))[0]
+            chat = db.get(Chat, handle.chat_id)
+            tool = _granted(db, chat.agent_id).get(call.tool, (None,))[0]
             args = _valid(tool, json.loads(call.arguments)) if tool else None
+            if call.scope_approved and call.tool not in scoped_tools(chat):
+                args = None
             call.status = "executing"
             db.commit()
-        status, result = "denied", "This tool is no longer granted to this agent."
+        handle.emit("step")
+        status, result = "denied", "The tool grant or workspace approval is no longer active."
         if args is not None:
             try:
                 status, result = "done", _hand_off(handle, args) if tool is HAND_OFF else await tool.run(handle.user_id, args)

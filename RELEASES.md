@@ -14,3 +14,5 @@ Versioning follows Semantic Versioning. MVP target is **0.1.0** after browser wo
 - Unreleased: seven selectable duck companions, flock dashboard branding, chat avatars and migration 0006.
 
 - Unreleased: approval-gated public GitHub cloning and local clone removal, workspace inspection and repository-aware backups. Docker image includes Git.
+
+- Unreleased: detailed action summaries and file diff previews, conversation-scoped workspace approvals, visible scope revocation, and migration 0007.

@@ -89,6 +89,7 @@ class Chat(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     agent_id: Mapped[int] = mapped_column(ForeignKey("agents.id"))
+    workspace_auto_tools: Mapped[str] = mapped_column(String(100), default="", server_default="")
     title: Mapped[str] = mapped_column(String(160), default="New conversation")
     created_at: Mapped[datetime] = mapped_column(DateTime(), default=now)
 
@@ -143,6 +144,7 @@ class ToolCall(Base):
     message_id: Mapped[int] = mapped_column(ForeignKey("messages.id", ondelete="CASCADE"), index=True)
     tool: Mapped[str] = mapped_column(String(60))
     arguments: Mapped[str] = mapped_column(Text(), default="{}")
+    scope_approved: Mapped[bool] = mapped_column(Boolean(), default=False, server_default=false())
     status: Mapped[str] = mapped_column(String(16), default="pending")
     result: Mapped[str] = mapped_column(Text(), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(), default=now)

@@ -166,3 +166,50 @@ def test_git_clone_permission_and_approval(env):
     o.call("POST", f"/api/tool-calls/{call['id']}/decision", json={"approve": True})
     o.run(f"/api/chats/{chat}/resume")
     assert o.calls(chat)[-1]["status"] == "error"
+
+
+def test_allow_workspace_scope_and_revoke(env):
+    o = env.owner
+    chat = o.chat(env.tooled["id"])
+    other = o.chat(env.tooled["id"])
+    o.call("PUT", "/api/files", json={"path": "scope.txt", "content": "old line\n"})
+    prompt = "\n".join([tool("write_file", path="scope.txt", content="new line\n"),
+        tool("write_file", path="scope-new.txt", content="more"),
+        tool("fetch_url", url="http://127.0.0.1/"),
+        tool("git_remove", path="repositories/example/repo")])
+    assert o.send(chat, prompt)[-1]["status"] == "awaiting_approval"
+    first, second, fetch, remove = o.calls(chat)
+    assert "replaces" in first["note"] and "-old line" in first["preview"] and "+new line" in first["preview"]
+    assert "Creates a new file" in second["note"]
+    assert not fetch["can_allow_workspace"] and not remove["can_allow_workspace"]
+    o.call("POST", f"/api/tool-calls/{fetch['id']}/decision", 422, json={"approve": True, "allow_workspace": True})
+    assert o.call("POST", f"/api/tool-calls/{first['id']}/decision", json={"approve": True, "allow_workspace": True}) == {"remaining": 2}
+    assert [c["status"] for c in o.calls(chat)] == ["approved", "approved", "pending", "pending"]
+    for c in (fetch, remove):
+        o.call("POST", f"/api/tool-calls/{c['id']}/decision", json={"approve": False})
+    assert o.run(f"/api/chats/{chat}/resume")[-1]["status"] == "completed"
+    assert set(o.read(chat)["workspace_auto_tools"]) == {"git_clone", "write_file"}
+    assert not o.read(other)["workspace_auto_tools"]
+    assert o.send(chat, tool("read_file", path="scope.txt"))[-1]["status"] == "completed"
+    assert "new line" in o.calls(chat)[-1]["result"]
+    assert o.send(chat, tool("write_file", path="scope-next.txt", content="next"))[-1]["status"] == "completed"
+    assert o.calls(chat)[-1]["scope_approved"]
+    assert o.send(other, tool("write_file", path="scope-other.txt", content="other"))[-1]["status"] == "awaiting_approval"
+    assert o.calls(other)[-1]["status"] == "pending"
+    o.call("POST", f"/api/chats/{other}/cancel")
+    o.call("POST", f"/api/chats/{chat}/workspace-approval/revoke")
+    assert not o.read(chat)["workspace_auto_tools"]
+    assert o.send(chat, tool("write_file", path="scope-next.txt", content="different"))[-1]["status"] == "awaiting_approval"
+    o.call("POST", f"/api/chats/{chat}/cancel")
+    assert {"chat.workspace_allowed", "tool.scope_approved", "chat.workspace_revoked"} <= {a["action"] for a in o.call("GET", "/api/audit")}
+
+def test_revoke_during_mixed_approval(env):
+    o = env.owner
+    chat = o.chat(env.tooled["id"])
+    o.send(chat, tool("write_file", path="revoked-scope.txt", content="x") + "\n" + tool("fetch_url", url="http://127.0.0.1/"))
+    write, fetch = o.calls(chat)
+    o.call("POST", f"/api/tool-calls/{write['id']}/decision", json={"approve": True, "allow_workspace": True})
+    o.call("POST", f"/api/chats/{chat}/workspace-approval/revoke")
+    assert [c["status"] for c in o.calls(chat)] == ["pending", "pending"]
+    o.call("POST", f"/api/chats/{chat}/cancel")
+    assert not any(f["path"] == "revoked-scope.txt" for f in o.call("GET", "/api/files"))
