@@ -34,3 +34,5 @@ footer{font-size:11px;color:var(--muted);margin-top:auto;padding:22px 34px;borde
 @media(max-width:620px){.hero-copy{max-width:100%}.flock-hero{padding:20px}.hero-companion .duck{width:110px;height:110px}.flock-grid{grid-template-columns:repeat(auto-fit,minmax(145px,1fr))}}
 
 .approval-banner{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 24px;background:#e4f4ed;border-bottom:1px solid #b7dcca;color:#173e30;flex-wrap:wrap}.approval-banner p{margin:4px 0 0}.tool-purpose{font-size:.9rem;line-height:1.5;margin:8px 0 12px}.tool-arg-label{font-size:.78rem;font-weight:700;color:var(--muted);margin-top:10px}.tool-card .tool-diff{max-height:320px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}.tool-card .actions{flex-wrap:wrap}.tool-card .actions+.hint{margin-top:8px}
+
+.pill.ok{color:#0f6b57}.pill.warn{color:#8a5200}.pill.fail{color:#b3261e}.mcp-tool{align-items:flex-start}.mcp-tool small{display:block;margin-top:3px;font-weight:400}.listrow details p{margin:8px 0}

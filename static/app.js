@@ -2,7 +2,7 @@
 const $ = (sel, root=document) => root.querySelector(sel);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
 let state = {claimed:true, user:null, agents:[], chats:[], branding:{site_name:"MallardBot",accent_color:"#5bd5bd"}};
-let memoryEdit=null, tools=[], files=[], live=new Map(), pollTimer;
+let mcpServers=[], editingMcp=null, health=null, modelNote="", memoryEdit=null, tools=[], files=[], live=new Map(), pollTimer;
 let providers=[], users=[], audits=[], screen="home", chatId=null, chatData=null, editId=null, editingProvider=null, schedules=[], connectors=[], editingConnector=null, inbox={unread:0,items:[]}, inboxTimer, editingSchedule=null, scheduleTimer, discovered=[], discoveredProvider=null, toastTimer;
 const admin = () => state.user && ["owner","admin"].includes(state.user.role);
 const brand = () => esc(state.branding.site_name);
@@ -26,7 +26,7 @@ async function refresh() {
   if(state.user){
     [providers,state.agents,state.chats,tools,schedules,connectors,inbox]=await Promise.all([api("/api/providers"),api("/api/agents"),api("/api/chats"),api("/api/tools"),api("/api/schedules"),api("/api/connectors"),api("/api/notifications")]);
     watchInbox();
-    if(admin())users=await api("/api/users");
+    if(admin())[users,mcpServers]=await Promise.all([api("/api/users"),api("/api/mcp-servers")]);
   }
   render();
 }
@@ -86,16 +86,17 @@ function agentsScreen(){
  if(editId!==null)return agentEditor();
  return '<main class="content"><div class="space"><div><p class="eyebrow">Agent studio</p><h1>Agents, with purpose.</h1><p class="lede">Each assistant gets its own identity, instructions, and model. Agents can be reconfigured without losing past conversations.</p></div>'+
  (admin()?button("＋ Create agent","create-agent","primary"):"")+'</div>'+
- (state.agents.length?'<div class="cols">'+state.agents.map(a=>'<div class="tile flock-tile"><div class="tile-top">'+duck(a)+'<span class="pill">'+(a.enabled?"Active":"Paused")+'</span></div><h3>'+esc(a.name)+'</h3><p>'+esc(a.description||"No description")+'</p><div class="metadata">'+esc(a.model)+'</div>'+
+ (state.agents.length?'<div class="cols">'+state.agents.map(a=>'<div class="tile flock-tile"><div class="tile-top">'+duck(a)+'<span class="pill">'+(a.enabled?"Active":"Paused")+'</span></div><h3>'+esc(a.name)+'</h3><p>'+esc(a.description||"No description")+'</p><div class="metadata">'+esc(a.model)+(hasMemory(a.id)?' · Memory saved':'')+'</div>'+
  '<div class="actions">'+(a.enabled?button("Chat","start-agent","primary small",'data-id="'+a.id+'"'):"")+button("Memory","edit-memory","small",'data-id="'+a.id+'"')+(admin()?button("Edit / mascot","edit-agent","small",'data-id="'+a.id+'"'):"")+'</div></div>').join("")+'</div>':emptyBlock("Build your first agent","Connect your model endpoint first, then assign a model and custom instructions.",admin()?"models":"home","Open model settings"))+'</main>';
 }
+const hasMemory = id => (state.memory_agent_ids||[]).includes(id);
 function memoryEditor(){
  const a=state.agents.find(x=>x.id===memoryEdit.id);
  return '<main class="content form-width"><div class="space"><h1>Memory — '+esc(a?.name)+'</h1>'+button("Cancel","cancel-memory","small")+'</div>'+
- '<form id="memory-form" class="panel"><div class="field"><label for="memory-content">Your private agent memory</label><textarea id="memory-content" name="content" maxlength="8000" rows="10">'+esc(memoryEdit.content)+'</textarea><p class="hint">Included in future requests to this agent’s configured model. Do not store secrets. Clear the text and save to delete it.</p></div><button class="button primary" type="submit">Save memory</button></form></main>';
+ '<form id="memory-form" class="panel"><div class="field"><label for="memory-content">Your private agent memory</label><textarea id="memory-content" name="content" maxlength="8000" rows="10">'+esc(memoryEdit.content)+'</textarea><p class="hint">Included in future requests to this agent’s configured model. Agents with the “Save to memory” tool can suggest a line, which is added only if you approve it. Only you can see this. Do not store secrets.</p></div><div class="actions"><button class="button primary" type="submit">Save memory</button>'+(memoryEdit.content?button("Delete memory","delete-memory","danger",'type="button"'):"")+'</div></form></main>';
 }
 function agentEditor(){
- const a=state.agents.find(x=>x.id===editId)||{name:"",description:"",instructions:"You are a helpful, accurate assistant. Use only the information available to you; admit uncertainty.",provider_id:providers[0]?.id,model:"",temperature:0.7,enabled:true,tools:[],handoffs:[]};
+ const a=state.agents.find(x=>x.id===editId)||{name:"",description:"",instructions:"You are a helpful, accurate assistant. Use only the information available to you; admit uncertainty.",provider_id:providers[0]?.id,model:"",temperature:0.7,enabled:true,tools:[],handoffs:[],mcp_tools:[]};
  const others=state.agents.filter(x=>x.id!==a.id);
  return '<main class="content form-width"><div class="space"><div><p class="eyebrow">Agent studio</p><h1>'+(a.id?"Edit agent":"Create an agent")+'</h1></div>'+button("Cancel","cancel-edit","small")+'</div>'+
  '<form id="agent-form" class="panel"><div class="field"><label>Name</label><input name="name" required minlength="2" maxlength="80" value="'+esc(a.name)+'" placeholder="Research assistant"></div>'+
@@ -107,17 +108,32 @@ function agentEditor(){
  '<div class="field"><label>Temperature (0–2)</label><input type="number" step="0.1" min="0" max="2" name="temperature" value="'+a.temperature+'"></div>'+
  '<fieldset class="field tools"><legend>Tools</legend><p class="hint">Off by default. Enable Clone GitHub repositories and the file tools for repository work. Your model must support tool calling. Tools marked “asks first” need approval. Workspace actions can be allowed for the current conversation.</p>'+
  tools.map(t=>'<label class="checklabel"><input type="checkbox" data-tool="'+esc(t.name)+'" '+(a.tools.includes(t.name)?"checked":"")+'> '+esc(t.label)+(t.needs_approval?' <span class="pill">Asks first</span>':"")+'</label>').join("")+'</fieldset>'+
+ mcpGrants(a)+
  (others.length?'<fieldset class="field tools"><legend>Can hand off to</legend><p class="hint">The agent may pass a conversation to these agents without asking. Each uses its own model connection and tools, and sees the conversation.</p>'+
  others.map(o=>'<label class="checklabel"><input type="checkbox" data-handoff="'+o.id+'" '+(a.handoffs.includes(o.id)?"checked":"")+'> '+esc(o.name)+(o.enabled?"":" (paused)")+'</label>').join("")+'</fieldset>':"")+
  '<label class="checklabel"><input type="checkbox" name="enabled" '+(a.enabled?"checked":"")+'> Active agent</label>'+
  '<div class="actions"><button class="button primary" type="submit">Save agent</button>'+(a.id?button("Delete","delete-agent","danger",'data-id="'+a.id+'"'):"")+'</div></form></main>';
 }
+function mcpGrants(a){
+ return mcpServers.filter(s=>s.tools.length).map(s=>'<fieldset class="field tools"><legend>MCP · '+esc(s.name)+(s.enabled?"":" (off)")+'</legend><p class="hint">Runs on '+esc(s.host)+'. Asks before every call.</p>'+
+ s.tools.map(t=>{const g=a.mcp_tools.find(x=>x.server_id===s.id&&x.tool===t.name),same=g&&g.fingerprint===t.fingerprint;
+  return '<label class="checklabel mcp-tool"><input type="checkbox" data-mcp="'+s.id+'" data-tool-name="'+esc(t.name)+'" data-fingerprint="'+esc(t.fingerprint)+'" '+(same?"checked":"")+'> <span>'+esc(t.name)+(g&&!same?' <span class="pill warn">Changed since granted</span>':"")+'<small class="hint">'+esc(t.description.slice(0,200))+'</small></span></label>';}).join("")+'</fieldset>').join("");
+}
+const HEALTH={ok:"OK",warn:"Check",fail:"Failed",skip:"Skipped"};
+function healthPanel(){
+ const p=providers.find(x=>x.id===health.id);
+ return '<div class="section panel" id="health"><div class="space"><h3>Agent readiness — '+esc(p?.name||"Provider")+'</h3>'+button("Close","close-health","small flat")+'</div>'+
+ '<form id="health-form"><div class="field"><label for="health-model">Model to test</label><div class="inline"><input id="health-model" name="model" list="health-models" maxlength="200" value="'+esc(health.model)+'" placeholder="Model identifier"><button class="button primary" type="submit" '+(health.running?"disabled":"")+'>'+(health.running?"Testing…":"Run test")+'</button></div>'+
+ '<datalist id="health-models">'+(discoveredProvider===health.id?discovered:[]).map(m=>'<option value="'+esc(m)+'"></option>').join("")+'</datalist><p class="hint">Sends up to four short requests. A paid provider may charge for them, and a large local model can take a minute to load.</p></div></form>'+
+ (health.steps||[]).map(s=>'<div class="listrow" data-step="'+esc(s.status)+'"><div><strong>'+esc(s.name)+'</strong><p>'+esc(s.detail)+(s.ms?' · '+(s.ms/1000).toFixed(1)+' s':"")+'</p></div><span class="pill '+esc(s.status)+'">'+esc(HEALTH[s.status]||s.status)+'</span></div>').join("")+'</div>';
+}
 function modelsScreen(){
  if(editingProvider!==null)return providerEditor();
  return '<main class="content"><div class="space"><div><p class="eyebrow">Model independence</p><h1>Bring your own intelligence.</h1><p class="lede">Run Ollama, LM Studio, llama.cpp, vLLM, or any OpenAI-compatible API. Your model credentials stay on your server.</p></div>'+
  (admin()?button("＋ Add connection","add-provider","primary"):"")+'</div>'+
- '<div class="panel">'+(providers.length?providers.map(p=>'<div class="listrow"><div class="inline"><div class="avatar">◈</div><div><strong>'+esc(p.name)+'</strong><p>'+esc(p.base_url)+' · '+(p.has_key?"API key saved":"No API key")+'</p></div></div><div class="actions">'+button("Test & list models","test-provider","small",'data-id="'+p.id+'"')+(admin()?button("Configure","edit-provider","small",'data-id="'+p.id+'"'):"")+'</div></div>').join(""):'<p>No connections yet.</p>')+'</div>'+
- (discoveredProvider!==null?'<div class="section panel"><h3>Discovered models — '+esc(providers.find(p=>p.id===discoveredProvider)?.name||"Provider")+'</h3><p class="hint">'+(discovered.map(esc).join(" · ")||"No models listed. Install a model or enter its identifier manually.")+'</p></div>':"")+
+ '<div class="panel">'+(providers.length?providers.map(p=>'<div class="listrow"><div class="inline"><div class="avatar">◈</div><div><strong>'+esc(p.name)+'</strong><p>'+esc(p.base_url)+' · '+(p.has_key?"API key saved":"No API key")+'</p></div></div><div class="actions">'+button("Test & list models","test-provider","small",'data-id="'+p.id+'"')+(admin()?button("Test agent readiness","open-health","small",'data-id="'+p.id+'"'+(p.enabled?"":" disabled"))+button("Configure","edit-provider","small",'data-id="'+p.id+'"'):"")+'</div></div>').join(""):'<p>No connections yet.</p>')+'</div>'+
+ (health?healthPanel():"")+
+ (discoveredProvider!==null?'<div class="section panel"><h3>Discovered models — '+esc(providers.find(p=>p.id===discoveredProvider)?.name||"Provider")+'</h3><p class="hint">'+(discovered.map(esc).join(" · ")||"No models listed. Install a model or enter its identifier manually.")+'</p>'+(modelNote?'<p class="run-note">'+esc(modelNote)+'</p>':"")+'</div>':"")+
  '<div class="section panel"><h3>Quick connection examples</h3><p class="hint"><strong>Ollama:</strong> http://127.0.0.1:11434/v1 (direct install) · http://host.docker.internal:11434/v1 (Docker on Mac)'+
  '<br><strong>LM Studio:</strong> http://127.0.0.1:1234/v1 · <strong>vLLM:</strong> https://your-server.example/v1</p></div></main>';
 }
@@ -141,11 +157,11 @@ function chatScreen(){
  const a=state.agents.find(x=>x.id===chatData.agent_id), stream=live.get(chatData.id), status=chatData.run?.status;
  const loading=busy(), waiting=!loading&&status==="awaiting_approval";
  return '<div class="chat-layout"><div class="chat-header"><div class="inline">'+duck(a)+'<div><strong>'+esc(a?.name||"Agent")+'</strong><div class="hint">'+esc(a?.model||"")+'</div></div></div>'+
- '<div class="actions">'+button("＋ New","new-chat","small") +button("Delete","delete-chat","small danger",'data-id="'+chatData.id+'"')+'</div></div>'+
+ '<div class="actions">'+button("Memory","edit-memory","small",'data-id="'+chatData.agent_id+'"')+button("＋ New","new-chat","small") +button("Delete","delete-chat","small danger",'data-id="'+chatData.id+'"')+'</div></div>'+
  (chatData.workspace_auto_tools?.length?'<div class="approval-banner"><div><strong>Workspace actions allowed for this chat</strong><p class="hint">'+esc(chatData.workspace_auto_tools.map(n=>tools.find(t=>t.name===n)?.label||n).join(' · '))+' · Other sensitive actions still ask first.</p></div>'+(!loading?button("Revoke","revoke-workspace","small"):'<span class="hint">Stop to revoke</span>')+'</div>':'')+
  '<div class="chat-thread" aria-live="polite">'+(chatData.messages.length?chatData.messages.map(m=>'<article class="message '+esc(m.role)+'">'+(m.role==="user"?'<div class="avatar">U</div>':duck(state.agents.find(x=>x.name===m.agent_name)||a))+'<div><div class="who">'+(m.role==="user"?"You":esc(m.agent_name||a?.name||"Agent"))+'</div><div class="body">'+esc(m.content)+'</div>'+(m.tool_calls||[]).map(toolCard).join("")+'</div></article>').join(""):
  '<div class="chat-empty">'+duck(a,"idle")+'<h1>What can I help you with?</h1><p class="lede">Powered by '+esc(a?.model||"your configured model")+'. This conversation stays in your workspace.</p></div>')+
- (loading?'<article class="message">'+duck(a,"working")+'<div id="live-body" class="body'+(stream?.text?"":" muted")+'">'+esc(stream?.text||"Thinking…")+'</div></article>':"")+
+ (loading?'<article class="message">'+duck(a,"working")+'<div id="live-body" class="body'+(stream?.text?"":" muted")+'">'+esc(stream?.text||stream?.notice||"Thinking…")+'</div></article>':"")+
  (!loading&&["error","cancelled","interrupted"].includes(status)?'<p class="run-note" role="status">'+esc(chatData.run.error||(status==="cancelled"?"Stopped.":"The response was interrupted."))+'</p>':"")+
  (!loading&&!waiting&&chatData.messages.length?'<div class="run-actions">'+button(status==="completed"||!status?"↻ Regenerate":"↻ Retry","retry","small flat")+'</div>':"")+'</div>'+
  '<form class="composer" id="message-form"><textarea name="content" required rows="2" maxlength="20000" aria-label="Message" placeholder="'+(waiting?"Approve or deny the request above to continue":"Message "+esc(a?.name||"agent")+"…")+'" '+(loading||waiting?"disabled":"")+'></textarea>'+
@@ -154,8 +170,8 @@ function chatScreen(){
 }
 const CALL_LABEL={pending:"Needs your approval",approved:"Approved",executing:"Working…",done:"Done",error:"Failed",denied:"Not run",cancelled:"Stopped"};
 function toolCard(c){
- const label=(tools.find(t=>t.name===c.tool)||{}).label||(c.tool==="hand_off"?"Handoff":c.tool), pending=c.status==="pending"&&!busy();
- const names={url:"Source URL",path:"Workspace path",content:"Proposed file content",connector:"Destination",subject:"Subject",message:"Message"};
+ const label=c.label||(tools.find(t=>t.name===c.tool)||{}).label||(c.tool==="hand_off"?"Handoff":c.tool), pending=c.status==="pending"&&!busy();
+ const names={url:"Source URL",path:"Workspace path",content:"Proposed file content",connector:"Destination",note:"Memory to add",subject:"Subject",message:"Message"};
  const scope=c.scope_approved?' <span class="pill">Allowed for chat</span>':"";
  return '<div class="tool-card '+esc(c.status)+'"><div class="space"><strong>'+esc(label)+'</strong><span class="pill">'+esc(CALL_LABEL[c.status]||c.status)+'</span></div>'+scope+
   (c.note?'<p class="tool-purpose">'+esc(c.note)+'</p>':"")+
@@ -165,7 +181,7 @@ function toolCard(c){
   (pending?'<div class="actions">'+button("Allow once","approve-call","primary small",'data-id="'+c.id+'"')+
     (c.can_allow_workspace?button("Allow for this chat","allow-workspace","small",'data-id="'+c.id+'"'):"")+
     button("Deny","deny-call","small",'data-id="'+c.id+'"')+'</div>'+
-    (c.can_allow_workspace?'<p class="hint">Allow for this chat covers granted repository cloning and file creation or replacement, including future turns. Repository deletion, web requests and sending messages still require individual approval.</p>':""):"")+'</div>';
+    (c.can_allow_workspace?'<p class="hint">Allow for this chat covers granted repository cloning and file creation or replacement, including future turns. Repository deletion, web requests, MCP tools, memory and sending messages still require individual approval.</p>':""):"")+'</div>';
 }
 function filesScreen(){
  return '<main class="content"><div class="space"><div><p class="eyebrow">Private workspace</p><h1>Your files.</h1><p class="lede">Files and cloned repositories that agents with file tools can use in your conversations. Other users cannot see them.</p></div>'+
@@ -251,6 +267,31 @@ function connectorsPanel(){
  (connectors.length?connectors.map(c=>'<div class="listrow"><div><strong>'+esc(c.name)+'</strong><p>'+esc(KIND[c.kind])+' · '+esc(c.kind==="email"?c.config.to_addrs.join(", "):c.config.host)+(c.enabled?"":" · Off")+'</p></div><div class="actions">'+button("Send test","test-connector","small",'data-id="'+c.id+'"')+button("Edit","edit-connector","small",'data-id="'+c.id+'"')+'</div></div>').join(""):
  '<p class="hint">Send notifications and approved agent messages to Slack, Discord, email or your own webhook.</p>')+'</div>';
 }
+function mcpPanel(){
+ return '<div class="panel section"><div class="space"><h3>MCP servers</h3>'+button("＋ Add MCP server","create-mcp","small")+'</div>'+
+ (mcpServers.length?mcpServers.map(s=>'<div class="listrow"><div><strong>'+esc(s.name)+'</strong><p>'+esc(s.host)+(s.enabled?"":" · Off")+' · '+(s.error?esc(s.error):s.checked_at?s.tools.length+' tools, loaded '+esc(when(s.checked_at)):"Tools not loaded yet")+'</p>'+
+  (s.tools.length||s.skipped.length?'<details><summary>Tools</summary>'+s.tools.map(t=>'<p><strong>'+esc(t.name)+'</strong> '+esc(t.description.slice(0,300))+'</p>').join("")+(s.skipped.length?'<p>Skipped: '+esc(s.skipped.join("; "))+'</p>':"")+'</details>':"")+
+  '</div><div class="actions">'+button("Load tools","load-mcp","small",'data-id="'+s.id+'"')+button("Edit","edit-mcp","small",'data-id="'+s.id+'"')+'</div></div>').join(""):
+ '<p class="hint">Connect tools from other systems that speak the Model Context Protocol. Nothing is available to an agent until you select it in the agent’s settings.</p>')+'</div>';
+}
+function mcpEditor(){
+ const s=mcpServers.find(x=>x.id===editingMcp)||{name:"",enabled:true,header:"Authorization",has_token:false};
+ return '<main class="content form-width"><div class="space"><div><p class="eyebrow">MCP servers</p><h1>'+(s.id?"Edit MCP server":"Add an MCP server")+'</h1></div>'+button("Cancel","cancel-edit","small")+'</div>'+
+ '<form id="mcp-form" class="panel"><div class="field"><label for="m-name">Name</label><input id="m-name" name="name" required minlength="2" maxlength="80" value="'+esc(s.name)+'" placeholder="Help desk"></div>'+
+ '<div class="field"><label for="m-url">Server URL'+(s.id?" (saved — leave blank to keep)":"")+'</label><input id="m-url" name="url" type="url" autocomplete="off" maxlength="2000" '+(s.id?"":"required")+' placeholder="https://example.com/mcp"><p class="hint">Streamable HTTP servers only. Plain http works on your local network. A new address ends every grant of this server’s tools.</p></div>'+
+ '<div class="field"><label for="m-token">Access token '+(s.has_token?"(saved — leave blank to keep)":"(optional)")+'</label><input id="m-token" name="token" type="password" autocomplete="new-password"></div>'+
+ '<div class="field"><label for="m-header">Send the token in this header</label><input id="m-header" name="header" required maxlength="64" value="'+esc(s.header)+'"><p class="hint">Authorization adds “Bearer” for you. Everyone who chats with a granted agent uses this one token, so give it only the access they should share.</p></div>'+
+ (s.has_token?'<label class="checklabel"><input type="checkbox" name="clear_token"> Remove the saved token</label>':"")+
+ '<label class="checklabel"><input type="checkbox" name="enabled" '+(s.enabled?"checked":"")+'> Active</label>'+
+ '<div class="actions"><button class="button primary" type="submit">Save and load tools</button>'+(s.id?button("Delete","delete-mcp","danger",'type="button" data-id="'+s.id+'"'):"")+'</div></form></main>';
+}
+async function loadMcp(id){
+ try{
+  const d=await api("/api/mcp-servers/"+id+"/refresh",{method:"POST"});await refresh();
+  const lost=d.changed.length+d.removed.length;
+  toast(d.tools.length+" tools loaded."+(lost?" "+lost+" changed or removed: agents lost them until you review their settings.":" Select them in an agent’s settings."),!!lost);
+ }catch(e){await refresh();throw e;}
+}
 function connectorEditor(){
  const c=connectors.find(x=>x.id===editingConnector)||{name:"",kind:"slack",enabled:true,config:{}}, g=c.config, mail=c.kind==="email";
  const field=(label,name,value,extra="")=>'<div class="field"><label for="c-'+name+'">'+label+'</label><input id="c-'+name+'" name="'+name+'" value="'+esc(value)+'" '+extra+'></div>';
@@ -269,11 +310,12 @@ function connectorEditor(){
 }
 function settingsScreen(){
  if(editingConnector!==null)return connectorEditor();
+ if(editingMcp!==null)return mcpEditor();
  return '<main class="content form-width"><p class="eyebrow">Settings</p><h1>'+(admin()?"Make the workspace yours.":"Your account.")+'</h1>'+
  (admin()?'<form id="settings-form" class="panel section"><h3>Appearance</h3><div class="field"><label>Workspace name</label><input name="site_name" value="'+brand()+'" required></div>'+
  '<div class="field"><label>Accent color</label><input type="color" name="accent_color" value="'+esc(state.branding.accent_color)+'" style="height:45px;padding:5px;max-width:130px"></div>'+
  '<button class="button primary" type="submit">Save settings</button></form>':"")+
- (admin()?connectorsPanel():"")+
+ (admin()?connectorsPanel()+mcpPanel():"")+
  '<div class="panel section"><h3>Your notifications</h3><div class="field"><label for="notify-connector">Also send them to</label><select id="notify-connector"><option value="">Nowhere else</option>'+
  connectors.filter(c=>c.enabled).map(c=>'<option value="'+c.id+'" '+(c.id===state.notify_connector_id?"selected":"")+'>'+esc(c.name)+' ('+KIND[c.kind]+')</option>').join("")+'</select><p class="hint">Others who can see that destination will see the names of your schedules.</p></div></div>'+
  '<div class="panel section"><h3>Change your password</h3><form id="password-form"><div class="field"><label>Current password</label><input type="password" name="old_password" required></div>'+
@@ -309,7 +351,8 @@ async function streamRun(id,action,body){
    const lines=(rest+decoder.decode(value,{stream:true})).split("\n");rest=lines.pop();
    for(const line of lines){
     const e=JSON.parse(line);
-    if(e.type==="delta"){run.text+=e.text;showLive(id,run);}
+    if(e.type==="delta"){run.notice="";run.text+=e.text;showLive(id,run);}
+    else if(e.type==="notice"){run.notice=e.text;showLive(id,run);}
     else if(e.type==="step"){run.text="";if(viewing(id))await reloadChat(id);}
    }
   }
@@ -323,7 +366,7 @@ function showLive(id,run){
  const el=$("#live-body"),thread=$(".chat-thread");
  if(!viewing(id)||!el)return;
  const pinned=thread.scrollHeight-thread.scrollTop-thread.clientHeight<80;
- el.classList.remove("muted");el.textContent=run.text;
+ el.classList.toggle("muted",!run.text);el.textContent=run.text||run.notice||"Thinking…";
  if(pinned)thread.scrollTop=thread.scrollHeight;
 }
 async function loadFiles(){files=await api("/api/files");if(screen==="files")render();}
@@ -333,7 +376,7 @@ async function startAgent(id){
 }
 document.addEventListener("click",async event=>{
  const screenEl=event.target.closest("[data-screen]");
- if(screenEl){screen=screenEl.dataset.screen;memoryEdit=null;editId=null;editingProvider=null;editingSchedule=null;editingConnector=null;if(screen==="notifications"){try{inbox=await api("/api/notifications")}catch(e){toast(e.message,true)}}if(screen==="schedules"){render();loadSchedules().catch(e=>toast(e.message,true));return;}if(screen==="chat"){chatData=null;chatId=null;}if(screen==="files"){try{files=await api("/api/files")}catch(e){toast(e.message,true)}}if(screen==="settings"&&admin()){try{audits=await api("/api/audit")}catch(e){toast(e.message,true)}}render();return;}
+ if(screenEl){screen=screenEl.dataset.screen;memoryEdit=null;health=null;editingMcp=null;editId=null;editingProvider=null;editingSchedule=null;editingConnector=null;if(screen==="notifications"){try{inbox=await api("/api/notifications")}catch(e){toast(e.message,true)}}if(screen==="schedules"){render();loadSchedules().catch(e=>toast(e.message,true));return;}if(screen==="chat"){chatData=null;chatId=null;}if(screen==="files"){try{files=await api("/api/files")}catch(e){toast(e.message,true)}}if(screen==="settings"&&admin()){try{audits=await api("/api/audit")}catch(e){toast(e.message,true)}}render();return;}
  const chatEl=event.target.closest("[data-chat]");
  if(chatEl){try{await enterChat(Number(chatEl.dataset.chat))}catch(e){toast(e.message,true)}return;}
  const btn=event.target.closest("[data-action]");
@@ -341,7 +384,7 @@ document.addEventListener("click",async event=>{
  const action=btn.dataset.action,id=Number(btn.dataset.id);
  try{
    switch(action){
-   case "logout":memoryEdit=null;await api("/api/logout",{method:"POST"});chatData=null;screen="home";await refresh();break;
+   case "logout":memoryEdit=null;health=null;editingMcp=null;await api("/api/logout",{method:"POST"});chatData=null;screen="home";await refresh();break;
    case "new-chat":screen="chat";chatData=null;chatId=null;render();break;
    case "cancel-run":btn.disabled=true;await api("/api/chats/"+chatId+"/cancel",{method:"POST"});if(!live.has(chatId))await reloadChat(chatId);break;
    case "retry":await streamRun(chatId,"retry");break;
@@ -353,12 +396,13 @@ document.addEventListener("click",async event=>{
    case "start-agent":await startAgent(id);break;
    case "open-chat":await enterChat(id);break;
    case "create-agent":editId=0;discovered=[];render();break;
-   case "edit-memory":{const data=await api("/api/agents/"+id+"/memory");memoryEdit={id,content:data.content};render();break;}
+   case "delete-memory":if(confirm("Permanently delete everything saved for this agent?")){await api("/api/agents/"+memoryEdit.id+"/memory",{method:"DELETE"});memoryEdit=null;await refresh();toast("Memory deleted");}break;
+   case "edit-memory":{const data=await api("/api/agents/"+id+"/memory");screen="agents";editId=null;memoryEdit={id,content:data.content};render();break;}
    case "cancel-memory":memoryEdit=null;render();break;
    case "edit-agent":screen="agents";editId=id;discovered=[];render();break;
    case "add-provider":editingProvider=0;render();break;
    case "edit-provider":editingProvider=id;render();break;
-   case "cancel-edit":editingConnector=null;editingSchedule=null;editId=null;editingProvider=null;render();break;
+   case "cancel-edit":editingMcp=null;editingConnector=null;editingSchedule=null;editId=null;editingProvider=null;render();break;
    case "read-all":await api("/api/notifications/read",{method:"POST",body:"{}"});inbox=await api("/api/notifications");render();break;
    case "open-notification":{const n=inbox.items.find(x=>x.id===id);await api("/api/notifications/read",{method:"POST",body:JSON.stringify({ids:[id]})});inbox=await api("/api/notifications");await enterChat(n.chat_id);break;}
    case "create-connector":editingConnector=0;render();break;
@@ -370,8 +414,14 @@ document.addEventListener("click",async event=>{
    case "run-schedule":await api("/api/schedules/"+id+"/run",{method:"POST"});toast("Run queued");await loadSchedules();break;
    case "toggle-schedule":{const s=schedules.find(x=>x.id===id);await api("/api/schedules/"+id,{method:"PUT",body:JSON.stringify({...s,enabled:!s.enabled})});await loadSchedules();break;}
    case "delete-schedule":if(confirm("Delete this schedule and its run history? Conversations you replied in are kept.")){await api("/api/schedules/"+id,{method:"DELETE"});editingSchedule=null;await loadSchedules();}break;
-   case "test-provider":{discovered=[];discoveredProvider=null;render();const data=await api("/api/providers/"+id+"/models");discovered=data.models;discoveredProvider=id;toast("Connected. Found "+discovered.length+" models.");render();break;}
-   case "discover-agent":{const id=Number($("#agent-provider").value);const data=await api("/api/providers/"+id+"/models");discovered=data.models;const dl=$("#model-options");dl.innerHTML=discovered.map(m=>'<option value="'+esc(m)+'"></option>').join("");toast("Found "+discovered.length+" models.");break;}
+   case "test-provider":{discovered=[];discoveredProvider=null;render();const data=await api("/api/providers/"+id+"/models");discovered=data.models;modelNote=data.note||"";discoveredProvider=id;toast("Connected. Found "+discovered.length+" models.");render();break;}
+   case "open-health":health={id,model:state.agents.find(a=>a.provider_id===id)?.model||(discoveredProvider===id?discovered[0]:"")||"",steps:null};render();$("#health-model").focus();break;
+   case "close-health":health=null;render();break;
+   case "create-mcp":editingMcp=0;render();break;
+   case "edit-mcp":editingMcp=id;render();break;
+   case "load-mcp":btn.disabled=true;await loadMcp(id);break;
+   case "delete-mcp":if(confirm("Delete this MCP server? Agents lose its tools immediately.")){await api("/api/mcp-servers/"+id,{method:"DELETE"});editingMcp=null;await refresh();}break;
+   case "discover-agent":{const id=Number($("#agent-provider").value);const data=await api("/api/providers/"+id+"/models");discovered=data.models;const dl=$("#model-options");dl.innerHTML=discovered.map(m=>'<option value="'+esc(m)+'"></option>').join("");toast(data.note||"Found "+discovered.length+" models.",!!data.note);break;}
    case "delete-agent":if(confirm("Delete this unused agent?")){await api("/api/agents/"+id,{method:"DELETE"});editId=null;await refresh()}break;
    case "delete-provider":if(confirm("Delete this connection?")){await api("/api/providers/"+id,{method:"DELETE"});editingProvider=null;await refresh()}break;
    case "delete-chat":if(confirm("Permanently delete this conversation?")){await api("/api/chats/"+id,{method:"DELETE"});chatData=null;chatId=null;await refresh();screen="home";render()}break;
@@ -388,9 +438,9 @@ document.addEventListener("submit",async event=>{
   if(form.id==="auth-form"){
    await api(state.claimed?"/api/login":"/api/bootstrap",{method:"POST",body:JSON.stringify(body)});screen="home";await refresh();await openLink();
   }else if(form.id==="memory-form"){
-   await api("/api/agents/"+memoryEdit.id+"/memory",{method:"PUT",body:JSON.stringify(body)});memoryEdit=null;render();toast("Memory saved");
+   await api("/api/agents/"+memoryEdit.id+"/memory",{method:"PUT",body:JSON.stringify({...body,previous:memoryEdit.content})});memoryEdit=null;await refresh();toast(body.content.trim()?"Memory saved":"Memory deleted");
   }else if(form.id==="agent-form"){
-   const payload={...body,provider_id:Number(body.provider_id),temperature:Number(body.temperature),tools:[...form.querySelectorAll("[data-tool]:checked")].map(x=>x.dataset.tool),handoffs:[...form.querySelectorAll("[data-handoff]:checked")].map(x=>Number(x.dataset.handoff)),enabled:form.elements.enabled.checked};
+   const payload={...body,provider_id:Number(body.provider_id),temperature:Number(body.temperature),tools:[...form.querySelectorAll("[data-tool]:checked")].map(x=>x.dataset.tool),mcp_tools:[...form.querySelectorAll("[data-mcp]:checked")].map(x=>({server_id:Number(x.dataset.mcp),tool:x.dataset.toolName,fingerprint:x.dataset.fingerprint})),handoffs:[...form.querySelectorAll("[data-handoff]:checked")].map(x=>Number(x.dataset.handoff)),enabled:form.elements.enabled.checked};
    await api(editId?"/api/agents/"+editId:"/api/agents",{method:editId?"PUT":"POST",body:JSON.stringify(payload)});
    editId=null;await refresh();toast("Agent saved");
   }else if(form.id==="provider-form"){
@@ -398,6 +448,13 @@ document.addEventListener("submit",async event=>{
    if(!payload.api_key && editingProvider)delete payload.api_key;
    await api(editingProvider?"/api/providers/"+editingProvider:"/api/providers",{method:editingProvider?"PUT":"POST",body:JSON.stringify(payload)});
    editingProvider=null;await refresh();toast("Model connection saved");
+  }else if(form.id==="health-form"){
+   const run=health={...health,model:body.model.trim(),steps:null,running:true};render();
+   try{const d=await api("/api/providers/"+run.id+"/check",{method:"POST",body:JSON.stringify({model:run.model})});run.steps=d.steps;run.model=d.model;}
+   finally{run.running=false;if(health===run&&screen==="models")render();}
+  }else if(form.id==="mcp-form"){
+   const s=await api(editingMcp?"/api/mcp-servers/"+editingMcp:"/api/mcp-servers",{method:editingMcp?"PUT":"POST",body:JSON.stringify({...body,clear_token:!!form.elements.clear_token?.checked,enabled:form.elements.enabled.checked})});
+   editingMcp=null;await refresh();toast("MCP server saved");if(s.enabled)await loadMcp(s.id);
   }else if(form.id==="connector-form"){
    const payload={...body,kind:form.elements.kind.value,port:Number(body.port)||587,to_addrs:body.to_addrs.split(",").map(x=>x.trim()).filter(Boolean),enabled:form.elements.enabled.checked};
    await api(editingConnector?"/api/connectors/"+editingConnector:"/api/connectors",{method:editingConnector?"PUT":"POST",body:JSON.stringify(payload)});

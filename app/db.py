@@ -151,6 +151,8 @@ class ToolCall(Base):
     message_id: Mapped[int] = mapped_column(ForeignKey("messages.id", ondelete="CASCADE"), index=True)
     tool: Mapped[str] = mapped_column(String(60))
     arguments: Mapped[str] = mapped_column(Text(), default="{}")
+    label: Mapped[str] = mapped_column(String(250), default="", server_default="")  # MCP calls: server and tool name at the time.
+    binding: Mapped[str] = mapped_column(String(64), default="", server_default="")
     scope_approved: Mapped[bool] = mapped_column(Boolean(), default=False, server_default=false())
     status: Mapped[str] = mapped_column(String(16), default="pending")
     result: Mapped[str] = mapped_column(Text(), default="")
@@ -205,6 +207,29 @@ class Connector(Base):
     config: Mapped[str] = mapped_column(Text(), default="{}")
     encrypted_secret: Mapped[str] = mapped_column(Text(), default="")
     enabled: Mapped[bool] = mapped_column(Boolean(), default=True)
+
+class McpServer(Base):
+    """identity changes with the address, which ends earlier grants. The URL and token are only in encrypted_secret."""
+    __tablename__ = "mcp_servers"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(80), unique=True)
+    config: Mapped[str] = mapped_column(Text(), default="{}")
+    encrypted_secret: Mapped[str] = mapped_column(Text(), default="")
+    enabled: Mapped[bool] = mapped_column(Boolean(), default=True)
+    identity: Mapped[str] = mapped_column(String(32), default="")
+    protocol: Mapped[str] = mapped_column(String(16), default="")
+    tools: Mapped[str] = mapped_column(Text(), default="[]")
+    skipped: Mapped[str] = mapped_column(Text(), default="[]")
+    error: Mapped[str] = mapped_column(Text(), default="")
+    checked_at: Mapped[datetime | None] = mapped_column(DateTime())
+
+class AgentMcpTool(Base):
+    """Grant of one MCP tool, valid only for the definition the administrator saw."""
+    __tablename__ = "agent_mcp_tools"
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agents.id", ondelete="CASCADE"), primary_key=True)
+    server_id: Mapped[int] = mapped_column(ForeignKey("mcp_servers.id", ondelete="CASCADE"), primary_key=True)
+    tool: Mapped[str] = mapped_column(String(128), primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(String(64))
 
 class NotifyPref(Base):
     __tablename__ = "notify_prefs"

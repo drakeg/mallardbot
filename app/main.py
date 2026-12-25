@@ -4,13 +4,13 @@ import asyncio
 import difflib
 import json
 import os
+import secrets
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
-import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -18,8 +18,8 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select, func, delete, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from .db import SessionLocal, LOCK_BOOTSTRAP, exclusive, migrate, User, LoginSession, Provider, Agent, AgentMemory, Chat, Message, Setting, Audit, AgentTool, Run, ToolCall, Schedule, ScheduleJob, AgentHandoff, Connector, Notification, NotifyPref, now
-from . import connectors, runner, scheduler, tools
+from .db import SessionLocal, LOCK_BOOTSTRAP, exclusive, migrate, User, LoginSession, Provider, Agent, AgentMemory, Chat, Message, Setting, Audit, AgentTool, Run, ToolCall, Schedule, ScheduleJob, AgentHandoff, AgentMcpTool, Connector, McpServer, Notification, NotifyPref, now
+from . import connectors, mcp, providers, runner, scheduler, tools
 from .proxy import EdgeConfig, EdgeMiddleware
 from .security import decrypt, encrypt, hash_password, valid_password, new_session, token_hash
 
@@ -35,7 +35,7 @@ async def lifespan(_):
     for task in background: task.cancel()
     await runner.shutdown()
 
-app = FastAPI(title="MallardBot", version="0.4.0", lifespan=lifespan, docs_url=None, redoc_url=None)
+app = FastAPI(title="MallardBot", version="0.5.0", lifespan=lifespan, docs_url=None, redoc_url=None)
 app.add_middleware(EdgeMiddleware, config=EDGE)
 STATIC = os.path.join(os.path.dirname(__file__), "..", "static")
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -52,6 +52,24 @@ class ProviderPayload(BaseModel):
     api_key: str | None = Field(default=None, max_length=5000)
     enabled: bool = True
 
+class McpGrant(BaseModel):
+    """fingerprint is the definition the administrator reviewed, as listed by /api/mcp-servers."""
+    server_id: int
+    tool: str = Field(max_length=128)
+    fingerprint: str = Field(max_length=64)
+
+class McpPayload(BaseModel):
+    """Leave url or token empty when updating to keep the saved value."""
+    name: str = Field(min_length=2, max_length=80)
+    url: str = Field(default="", max_length=2000)
+    token: str = Field(default="", max_length=5000, pattern=r"^([\x21-\x7e]([\x20-\x7e]*[\x21-\x7e])?)?$")
+    header: str = Field(default="Authorization", max_length=64)
+    clear_token: bool = False
+    enabled: bool = True
+
+class CheckPayload(BaseModel):
+    model: str = Field(default="", max_length=200)
+
 class AgentPayload(BaseModel):
     avatar: str | None = Field(default=None, pattern="^(mallard|developer|scout|planner|creative|guard|helper)$")
     name: str = Field(min_length=2, max_length=80)
@@ -63,6 +81,7 @@ class AgentPayload(BaseModel):
     enabled: bool = True
     tools: list[str] | None = Field(default=None, max_length=50)  # None leaves existing grants unchanged
     handoffs: list[int] | None = Field(default=None, max_length=50)  # Agents this one may hand off to; None leaves them unchanged
+    mcp_tools: list[McpGrant] | None = Field(default=None, max_length=60)  # None leaves them unchanged
 
 class DecisionPayload(BaseModel):
     approve: bool
@@ -76,7 +95,8 @@ class MessagePayload(BaseModel):
     content: str = Field(min_length=1, max_length=20000)
 
 class MemoryPayload(BaseModel):
-    content: str = Field(max_length=8000)
+    content: str = Field(max_length=runner.MAX_MEMORY_CHARS)
+    previous: str | None = None  # What the editor was showing; a mismatch means memory changed meanwhile.
 
 class ChatPayload(BaseModel):
     agent_id: int
@@ -198,8 +218,17 @@ def handoff_ids(db):
         result[h.agent_id].append(h.target_id)
     return result
 
-def agent_json(a, granted=(), handoffs=()):
-    return {"id": a.id, "avatar": a.avatar, "tools": list(granted), "handoffs": list(handoffs), "name": a.name, "description": a.description, "instructions": a.instructions, "model": a.model, "provider_id": a.provider_id, "temperature": a.temperature, "enabled": a.enabled}
+def mcp_grants(db):
+    """Every grant by agent. active is false when the tool changed or its server is off or gone."""
+    result, current = defaultdict(list), {}
+    for s in db.scalars(select(McpServer).where(McpServer.enabled == True)):
+        for t in mcp.catalog(s).values(): current[s.id, t["name"]] = mcp.fingerprint(s, t)
+    for g in db.scalars(select(AgentMcpTool).order_by(AgentMcpTool.server_id, AgentMcpTool.tool)):
+        result[g.agent_id].append({"server_id": g.server_id, "tool": g.tool, "fingerprint": g.fingerprint, "active": current.get((g.server_id, g.tool)) == g.fingerprint})
+    return result
+
+def agent_json(a, granted=(), handoffs=(), mcp_tools=()):
+    return {"mcp_tools": list(mcp_tools), "id": a.id, "avatar": a.avatar, "tools": list(granted), "handoffs": list(handoffs), "name": a.name, "description": a.description, "instructions": a.instructions, "model": a.model, "provider_id": a.provider_id, "temperature": a.temperature, "enabled": a.enabled}
 
 def validate_endpoint(url):
     u = urlparse(url)
@@ -245,10 +274,11 @@ def state(request: Request, db: Session = Depends(db_session)):
         if user and user.enabled:
             base["user"] = user_json(user)
             base["csrf"] = sess.csrf_token
-            granted, targets = grants(db), handoff_ids(db)
+            granted, targets, connected = grants(db), handoff_ids(db), mcp_grants(db)
+            base["memory_agent_ids"] = db.scalars(select(AgentMemory.agent_id).where(AgentMemory.user_id == user.id)).all()
             pref = db.get(NotifyPref, user.id)
             base["notify_connector_id"] = pref.connector_id if pref else None
-            base["agents"] = [agent_json(a, granted[a.id], targets[a.id]) for a in db.scalars(select(Agent).where(Agent.enabled == True).order_by(Agent.id)).all()]
+            base["agents"] = [agent_json(a, granted[a.id], targets[a.id], connected[a.id]) for a in db.scalars(select(Agent).where(Agent.enabled == True).order_by(Agent.id)).all()]
             base["chats"] = chat_list(db, user)
     return base
 
@@ -344,28 +374,28 @@ def delete_provider(provider_id: int, auth=Depends(auth_admin), db: Session = De
 async def models(provider_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
     p = db.get(Provider, provider_id)
     if not p or not p.enabled: fail(404, "Provider unavailable")
-    headers = {"Authorization": f"Bearer {decrypt(p.encrypted_key)}"} if p.encrypted_key else {}
+    base_url, headers = p.base_url, providers.auth_headers(p)
+    db.rollback()
     try:
-        async with httpx.AsyncClient(timeout=12, trust_env=False, follow_redirects=False) as client:
-            r = await client.get(p.base_url + "/models", headers=headers)
-            if r.status_code in (401, 403):
-                fail(502, "Model server rejected credentials. Check the saved API key.")
-            if r.status_code in (404, 405, 501):
-                fail(502, "Model listing is not supported. Enter the model identifier manually.")
-            r.raise_for_status()
-            data = r.json()
-            if not isinstance(data, dict) or not isinstance(data.get("data"), list):
-                fail(502, "Model server returned an unsupported model list. Enter the model identifier manually.")
-            return {"models": sorted({m["id"] for m in data["data"] if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"].strip()})}
-    except httpx.TimeoutException:
-        fail(502, "Model server timed out. Check its load and network connection, then retry.")
-    except (httpx.HTTPError, ValueError):
-        fail(502, "Model server unavailable. Confirm its address and that it is running.")
+        found, note = await providers.list_models(base_url, headers)
+    except providers.ProviderError as exc:
+        fail(502, str(exc))
+    return {"models": found, **({"note": note} if note else {})}
+
+@app.post("/api/providers/{provider_id}/check")
+async def check_provider(provider_id: int, payload: CheckPayload, auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    """Send up to four small requests, as an agent would. A paid provider may charge for them."""
+    p = db.get(Provider, provider_id)
+    if not p or not p.enabled: fail(404, "Provider unavailable")
+    model = payload.model.strip() or db.scalar(select(Agent.model).where(Agent.provider_id == p.id).order_by(Agent.enabled.desc(), Agent.id).limit(1)) or ""
+    base_url, headers = p.base_url, providers.auth_headers(p)
+    audit(db, auth[0].id, "provider.checked", f"provider={p.id} model={model}"); db.commit()
+    return {"model": model, "steps": await providers.check(base_url, headers, model)}
 
 @app.get("/api/agents")
 def get_agents(auth=Depends(current_auth), db: Session = Depends(db_session)):
-    granted, targets = grants(db), handoff_ids(db)
-    return [agent_json(a, granted[a.id], targets[a.id]) for a in db.scalars(select(Agent).order_by(Agent.id)).all()]
+    granted, targets, connected = grants(db), handoff_ids(db), mcp_grants(db)
+    return [agent_json(a, granted[a.id], targets[a.id], connected[a.id]) for a in db.scalars(select(Agent).order_by(Agent.id)).all()]
 
 @app.get("/api/agents/{agent_id}/memory")
 def get_memory(agent_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
@@ -379,6 +409,8 @@ def save_memory(agent_id: int, payload: MemoryPayload, auth=Depends(current_auth
     if not db.get(Agent, agent_id): fail(404, "Agent not found")
     key = (auth[0].id, agent_id)
     row = db.get(AgentMemory, key)
+    if payload.previous is not None and payload.previous != (row.content if row else ""):
+        fail(409, "This memory changed while you were editing. Copy your text, reopen it and try again.")
     content = payload.content.strip()
     if content:
         if row: row.content = content
@@ -387,6 +419,14 @@ def save_memory(agent_id: int, payload: MemoryPayload, auth=Depends(current_auth
     audit(db, key[0], "memory.updated" if content else "memory.cleared", f"agent={agent_id}")
     db.commit()
     return {"content": content}
+
+@app.delete("/api/agents/{agent_id}/memory")
+def delete_memory(agent_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    exclusive(db, LOCK_BOOTSTRAP)
+    row = db.get(AgentMemory, (auth[0].id, agent_id))
+    if not row: fail(404, "Nothing is saved for this agent")
+    db.delete(row); audit(db, auth[0].id, "memory.deleted", f"agent={agent_id}"); db.commit()
+    return {"ok": True}
 
 @app.get("/api/tools")
 def get_tools(auth=Depends(current_auth)):
@@ -411,24 +451,42 @@ def set_handoffs(db, actor, agent_id, targets):
     db.flush()
     return db.scalars(select(AgentHandoff.target_id).where(AgentHandoff.agent_id == agent_id).order_by(AgentHandoff.target_id)).all()
 
+def set_mcp_tools(db, actor, agent_id, wanted):
+    if wanted is not None:
+        servers, chosen = {}, {}
+        for g in wanted:
+            server = servers.setdefault(g.server_id, db.get(McpServer, g.server_id))
+            tool = mcp.catalog(server).get(g.tool) if server else None
+            if not tool: fail(422, f"The MCP tool {g.tool} is no longer offered")
+            if mcp.fingerprint(server, tool) != g.fingerprint: fail(409, f"The MCP tool {g.tool} changed. Review it, then select it again.")
+            chosen[g.server_id, g.tool] = g.fingerprint
+        db.execute(delete(AgentMcpTool).where(AgentMcpTool.agent_id == agent_id))
+        for (server_id, name), fingerprint in chosen.items():
+            db.add(AgentMcpTool(agent_id=agent_id, server_id=server_id, tool=name, fingerprint=fingerprint))
+        audit(db, actor, "agent.mcp_tools.set", f"agent={agent_id} tools={','.join(f'{s}:{n}' for s, n in sorted(chosen)) or 'none'}")
+    db.flush()
+    return mcp_grants(db)[agent_id]
+
 @app.post("/api/agents", status_code=201)
 def create_agent(payload: AgentPayload, auth=Depends(auth_admin), db: Session = Depends(db_session)):
     if not db.get(Provider, payload.provider_id): fail(422, "Provider not found")
-    a = Agent(**payload.model_dump(exclude={"tools", "handoffs"}, exclude_none=True))
+    a = Agent(**payload.model_dump(exclude={"tools", "handoffs", "mcp_tools"}, exclude_none=True))
     db.add(a); db.flush(); granted = set_grants(db, auth[0].id, a.id, payload.tools); targets = set_handoffs(db, auth[0].id, a.id, payload.handoffs)
+    connected = set_mcp_tools(db, auth[0].id, a.id, payload.mcp_tools)
     audit(db, auth[0].id, "agent.created", str(a.id)); db.commit()
-    return agent_json(a, granted, targets)
+    return agent_json(a, granted, targets, connected)
 
 @app.put("/api/agents/{agent_id}")
 def update_agent(agent_id: int, payload: AgentPayload, auth=Depends(auth_admin), db: Session = Depends(db_session)):
     a = db.get(Agent, agent_id)
     if not a: fail(404, "Agent not found")
     if not db.get(Provider, payload.provider_id): fail(422, "Provider not found")
-    for k,v in payload.model_dump(exclude={"tools", "handoffs"}, exclude_none=True).items(): setattr(a,k,v)
+    for k,v in payload.model_dump(exclude={"tools", "handoffs", "mcp_tools"}, exclude_none=True).items(): setattr(a,k,v)
     db.execute(update(Chat).where(Chat.agent_id == a.id).values(workspace_auto_tools=""))  # Agent/model changes require fresh consent.
     granted = set_grants(db, auth[0].id, a.id, payload.tools); targets = set_handoffs(db, auth[0].id, a.id, payload.handoffs)
+    connected = set_mcp_tools(db, auth[0].id, a.id, payload.mcp_tools)
     audit(db, auth[0].id, "agent.updated", str(a.id)); db.commit()
-    return agent_json(a, granted, targets)
+    return agent_json(a, granted, targets, connected)
 
 @app.delete("/api/agents/{agent_id}")
 def delete_agent(agent_id: int, auth=Depends(auth_admin), db: Session = Depends(db_session)):
@@ -496,7 +554,9 @@ def call_json(t, user_id):
     if t.tool == "send_message": note = "Sends the exact subject and message below to the configured external destination. This cannot be undone."
     if t.tool == "read_file": note = "Reads a text file from your private workspace; does not modify it."
     if t.tool == "list_files": note = "Lists files in your private workspace; does not modify them."
-    return {"id": t.id, "tool": t.tool, "arguments": arguments, "status": t.status, "result": t.result,
+    if t.tool == "remember": note = "Adds this line to your private memory for this agent, which is sent to its model in future chats. You can edit or delete it under Agents, Memory."
+    if t.binding: note = "Runs on the external MCP server named above, which receives exactly these arguments. MallardBot cannot undo what happens there. Your approval covers this one call."
+    return {"id": t.id, "label": t.label, "tool": t.tool, "arguments": arguments, "status": t.status, "result": t.result,
             "note": note, "preview": preview, "scope_approved": t.scope_approved,
             "can_allow_workspace": t.tool in tools.WORKSPACE_AUTO_TOOLS}
 
@@ -784,6 +844,82 @@ async def test_connector(connector_id: int, auth=Depends(auth_admin), db: Sessio
     except tools.ToolError as exc:
         fail(502, str(exc))
     return {"ok": True}
+
+def mcp_json(s):
+    return {"id": s.id, "name": s.name, "enabled": s.enabled, **json.loads(s.config), "protocol": s.protocol, "error": s.error, "checked_at": utc(s.checked_at),
+            "skipped": json.loads(s.skipped), "tools": [{"name": t["name"], "description": t["description"], "schema": t["schema"], "fingerprint": mcp.fingerprint(s, t)} for t in mcp.catalog(s).values()]}
+
+def apply_mcp(s, p):
+    if not mcp.allowed_header(p.header): fail(422, "That header name cannot be used for a token")
+    saved = json.loads(decrypt(s.encrypted_secret or "") or "{}")
+    url = p.url.strip() or saved.get("url", "")
+    try:
+        parsed, host = connectors.parse_url(url)
+    except tools.ToolError as exc:
+        fail(422, str(exc))
+    if parsed.fragment: fail(422, "Remove the # part of the URL")
+    moved = url != saved.get("url")
+    # A saved token is never sent to an address it was not entered for.
+    token = p.token or ("" if moved or p.clear_token else saved.get("token", ""))
+    if moved: s.identity, s.tools, s.skipped, s.protocol, s.error, s.checked_at = secrets.token_hex(16), "[]", "[]", "", "", None
+    s.name, s.enabled, s.config = p.name, p.enabled, json.dumps({"host": host, "header": p.header, "has_token": bool(token)})
+    s.encrypted_secret = encrypt(json.dumps({"url": url, "token": token}))
+
+def save_mcp(db, s, actor, action):
+    try:
+        db.add(s); db.flush()
+    except IntegrityError:
+        db.rollback()
+        fail(409, "An MCP server with that name already exists")
+    audit(db, actor, action, f"mcp={s.id} enabled={s.enabled}"); db.commit()
+    return mcp_json(s)
+
+def find_mcp(db, server_id):
+    s = db.get(McpServer, server_id)
+    if not s: fail(404, "MCP server not found")
+    return s
+
+@app.get("/api/mcp-servers")
+def get_mcp_servers(auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    return [mcp_json(s) for s in db.scalars(select(McpServer).order_by(McpServer.id))]
+
+@app.post("/api/mcp-servers", status_code=201)
+def create_mcp_server(payload: McpPayload, auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    s = McpServer()
+    apply_mcp(s, payload)
+    return save_mcp(db, s, auth[0].id, "mcp.created")
+
+@app.put("/api/mcp-servers/{server_id}")
+def update_mcp_server(server_id: int, payload: McpPayload, auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    s = find_mcp(db, server_id)
+    with db.no_autoflush: apply_mcp(s, payload)
+    return save_mcp(db, s, auth[0].id, "mcp.updated")
+
+@app.delete("/api/mcp-servers/{server_id}")
+def delete_mcp_server(server_id: int, auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    db.delete(find_mcp(db, server_id))
+    audit(db, auth[0].id, "mcp.deleted", f"mcp={server_id}"); db.commit()
+    return {"ok": True}
+
+@app.post("/api/mcp-servers/{server_id}/refresh")
+async def refresh_mcp_server(server_id: int, auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    """Load the tool list. Nothing is granted here, and grants of changed tools stop working."""
+    s, actor = find_mcp(db, server_id), auth[0].id
+    before, identity = {n: mcp.fingerprint(s, t) for n, t in mcp.catalog(s).items()}, s.identity
+    db.expunge(s); db.rollback()  # No transaction stays open while the server is contacted.
+    found, error = None, ""
+    try:
+        found = await mcp.list_tools(s)
+    except tools.ToolError as exc:
+        error = str(exc)
+    s = find_mcp(db, server_id)
+    if s.identity != identity: fail(409, "The server's address changed meanwhile. Load its tools again.")
+    s.error, s.checked_at = error, now()
+    if found: s.protocol, s.tools, s.skipped = found[0], json.dumps(found[1]), json.dumps(found[2])
+    audit(db, actor, "mcp.refreshed", f"mcp={s.id} {'failed' if error else f'tools={len(found[1])}'}"); db.commit()
+    if error: fail(502, error)
+    after = {n: mcp.fingerprint(s, t) for n, t in mcp.catalog(s).items()}
+    return {**mcp_json(s), "changed": sorted(n for n in before if n in after and before[n] != after[n]), "removed": sorted(set(before) - set(after))}
 
 @app.get("/api/notifications")
 def get_notifications(auth=Depends(current_auth), db: Session = Depends(db_session)):

@@ -25,6 +25,7 @@ def saved(tmp_path_factory):
     owner.call("PUT", "/api/files", json={"path": "notes/a b.txt", "content": "duck"})
     owner.call("POST", "/api/schedules", 201, json={"name": "Daily", "agent_id": agent, "prompt": "Hi", "at_time": "08:00", "days": [0], "timezone": "America/New_York"})
     owner.call("POST", "/api/connectors", 201, json={"name": "Hook", "kind": "slack", "url": "https://hooks.example.test/x"})
+    owner.call("POST", "/api/mcp-servers", 201, json={"name": "Desk", "url": "https://mcp.example.test/mcp", "token": "mcp-secret"})
     repo = data / "workspaces/1/repositories/example/project"
     (repo / ".git").mkdir(parents=True)
     (repo / ".git/HEAD").write_text("ref: refs/heads/main")
@@ -53,6 +54,7 @@ def test_restore_gives_a_working_installation(saved, tmp_path):
         assert owner.http.get("/api/files/content", params={"path": "notes/a b.txt"}).text == "duck"
         assert owner.call("GET", "/api/schedules")[0]["name"] == "Daily"
         assert owner.call("GET", "/api/connectors")[0]["config"]["host"] == "hooks.example.test"
+        desk = owner.call("GET", "/api/mcp-servers")[0]; assert desk["host"] == "mcp.example.test" and desk["has_token"]
         chat = owner.chat(saved.agent); assert chat > saved.chat
         assert owner.send(chat, "Again")[-1]["status"] == "completed"
         assert saved.model.seen[-1]["auth"] == "Bearer sk-secret"  # The key still opens stored secrets.

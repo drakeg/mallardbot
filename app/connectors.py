@@ -35,17 +35,17 @@ def parse_url(url):
         raise ToolError("Enter a full http(s) URL without a user name in it")
     return parsed, host
 
-async def target(url):
+async def target(url, what="connector"):
     """Resolve once and connect to exactly that address. Plain HTTP is only for the local network."""
     parsed, host = parse_url(url)
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     try:
         found = [ipaddress.ip_address(a) for a in await tools.resolve(host, port)]
     except (OSError, UnicodeError, ValueError):
-        raise ToolError("Could not resolve the connector's host")
+        raise ToolError(f"Could not resolve the {what}'s host")
     found = [getattr(ip, "ipv4_mapped", None) or ip for ip in found]
     if not found or any(ip.is_link_local or ip.is_multicast or ip.is_unspecified for ip in found):
-        raise ToolError("The connector's address is not allowed")
+        raise ToolError(f"The {what}'s address is not allowed")
     if parsed.scheme == "http" and not all(ip.is_private for ip in found):
         raise ToolError("Plain HTTP is only allowed on your local network. Use HTTPS.")
     return parsed, host, str(found[0])
@@ -63,7 +63,7 @@ def web_body(kind, subject, text, link):
 async def send_web(kind, secret, subject, text, link):
     body = json.dumps(web_body(kind, subject, text, link)).encode()
     parsed, host, ip = await target(secret["url"])
-    headers = {"Host": parsed.netloc.decode("ascii"), "Content-Type": "application/json", "User-Agent": "MallardBot/0.4"}
+    headers = {"Host": parsed.netloc.decode("ascii"), "Content-Type": "application/json", "User-Agent": "MallardBot/0.5"}
     if secret.get("signing_secret"):
         headers["X-MallardBot-Signature"] = "sha256=" + hmac.new(secret["signing_secret"].encode(), body, hashlib.sha256).hexdigest()
     try:
