@@ -31,3 +31,5 @@ Provider reliability increment: discovery diagnostics and model-list validation 
 
 - P0: Action-capable agents — public GitHub cloning and workspace inspection (current increment); next: GitHub authentication, branch/status/diff/commit workflows and isolated allowlisted command execution with explicit permission, time/resource limits and audit.
 - P1: General connector/MCP capabilities with per-agent grants, user approval, scoped credentials, and action results.
+
+- Done: Chat-scoped workspace approvals and detailed action previews. Next: finer per-repository permissions, progress streaming from long-running commands, and isolated command execution.

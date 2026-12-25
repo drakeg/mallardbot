@@ -105,7 +105,7 @@ function agentEditor(){
  '<div class="field"><label>Model identifier</label><div class="inline"><input name="model" list="model-options" required value="'+esc(a.model)+'" placeholder="llama3.2"><button type="button" class="button" data-action="discover-agent">Discover</button></div><datalist id="model-options">'+discovered.map(m=>'<option value="'+esc(m)+'"></option>').join("")+'</datalist><p class="hint">Type a model name or discover installed models from this provider.</p></div>'+
  '<div class="field"><label>System instructions</label><textarea name="instructions" required rows="7">'+esc(a.instructions)+'</textarea></div>'+
  '<div class="field"><label>Temperature (0–2)</label><input type="number" step="0.1" min="0" max="2" name="temperature" value="'+a.temperature+'"></div>'+
- '<fieldset class="field tools"><legend>Tools</legend><p class="hint">Off by default. Enable Clone GitHub repositories and the file tools for repository work. Your model must support tool calling. Tools marked “asks first” need the user’s approval every time.</p>'+
+ '<fieldset class="field tools"><legend>Tools</legend><p class="hint">Off by default. Enable Clone GitHub repositories and the file tools for repository work. Your model must support tool calling. Tools marked “asks first” need approval. Workspace actions can be allowed for the current conversation.</p>'+
  tools.map(t=>'<label class="checklabel"><input type="checkbox" data-tool="'+esc(t.name)+'" '+(a.tools.includes(t.name)?"checked":"")+'> '+esc(t.label)+(t.needs_approval?' <span class="pill">Asks first</span>':"")+'</label>').join("")+'</fieldset>'+
  (others.length?'<fieldset class="field tools"><legend>Can hand off to</legend><p class="hint">The agent may pass a conversation to these agents without asking. Each uses its own model connection and tools, and sees the conversation.</p>'+
  others.map(o=>'<label class="checklabel"><input type="checkbox" data-handoff="'+o.id+'" '+(a.handoffs.includes(o.id)?"checked":"")+'> '+esc(o.name)+(o.enabled?"":" (paused)")+'</label>').join("")+'</fieldset>':"")+
@@ -142,6 +142,7 @@ function chatScreen(){
  const loading=busy(), waiting=!loading&&status==="awaiting_approval";
  return '<div class="chat-layout"><div class="chat-header"><div class="inline">'+duck(a)+'<div><strong>'+esc(a?.name||"Agent")+'</strong><div class="hint">'+esc(a?.model||"")+'</div></div></div>'+
  '<div class="actions">'+button("＋ New","new-chat","small") +button("Delete","delete-chat","small danger",'data-id="'+chatData.id+'"')+'</div></div>'+
+ (chatData.workspace_auto_tools?.length?'<div class="approval-banner"><div><strong>Workspace actions allowed for this chat</strong><p class="hint">'+esc(chatData.workspace_auto_tools.map(n=>tools.find(t=>t.name===n)?.label||n).join(' · '))+' · Other sensitive actions still ask first.</p></div>'+(!loading?button("Revoke","revoke-workspace","small"):'<span class="hint">Stop to revoke</span>')+'</div>':'')+
  '<div class="chat-thread" aria-live="polite">'+(chatData.messages.length?chatData.messages.map(m=>'<article class="message '+esc(m.role)+'">'+(m.role==="user"?'<div class="avatar">U</div>':duck(state.agents.find(x=>x.name===m.agent_name)||a))+'<div><div class="who">'+(m.role==="user"?"You":esc(m.agent_name||a?.name||"Agent"))+'</div><div class="body">'+esc(m.content)+'</div>'+(m.tool_calls||[]).map(toolCard).join("")+'</div></article>').join(""):
  '<div class="chat-empty">'+duck(a,"idle")+'<h1>What can I help you with?</h1><p class="lede">Powered by '+esc(a?.model||"your configured model")+'. This conversation stays in your workspace.</p></div>')+
  (loading?'<article class="message">'+duck(a,"working")+'<div id="live-body" class="body'+(stream?.text?"":" muted")+'">'+esc(stream?.text||"Thinking…")+'</div></article>':"")+
@@ -154,11 +155,17 @@ function chatScreen(){
 const CALL_LABEL={pending:"Needs your approval",approved:"Approved",executing:"Working…",done:"Done",error:"Failed",denied:"Not run",cancelled:"Stopped"};
 function toolCard(c){
  const label=(tools.find(t=>t.name===c.tool)||{}).label||(c.tool==="hand_off"?"Handoff":c.tool), pending=c.status==="pending"&&!busy();
- return '<div class="tool-card '+esc(c.status)+'"><div class="space"><strong>'+esc(label)+'</strong><span class="pill">'+esc(CALL_LABEL[c.status]||c.status)+'</span></div>'+
-  Object.entries(c.arguments).map(([k,v])=>'<div class="hint">'+esc(k)+'</div><pre>'+esc(typeof v==="string"?v:JSON.stringify(v))+'</pre>').join("")+
-  (c.note?'<p class="run-note">'+esc(c.note)+'</p>':"")+
-  (c.result?'<details><summary>Result</summary><pre>'+esc(c.result)+'</pre></details>':"")+
-  (pending?'<div class="actions">'+button("Approve","approve-call","primary small",'data-id="'+c.id+'"')+button("Deny","deny-call","small",'data-id="'+c.id+'"')+'</div>':"")+'</div>';
+ const names={url:"Source URL",path:"Workspace path",content:"Proposed file content",connector:"Destination",subject:"Subject",message:"Message"};
+ const scope=c.scope_approved?' <span class="pill">Allowed for chat</span>':"";
+ return '<div class="tool-card '+esc(c.status)+'"><div class="space"><strong>'+esc(label)+'</strong><span class="pill">'+esc(CALL_LABEL[c.status]||c.status)+'</span></div>'+scope+
+  (c.note?'<p class="tool-purpose">'+esc(c.note)+'</p>':"")+
+  Object.entries(c.arguments).map(([k,v])=>'<div class="tool-arg-label">'+esc(names[k]||k)+'</div><pre>'+esc(typeof v==="string"?v:JSON.stringify(v))+'</pre>').join("")+
+  (c.preview?'<div class="tool-arg-label">Proposed changes</div><pre class="tool-diff">'+esc(c.preview)+'</pre>':"")+
+  (c.result?'<details'+(c.result.length<600?' open':'')+'><summary>Result</summary><pre>'+esc(c.result)+'</pre></details>':"")+
+  (pending?'<div class="actions">'+button("Allow once","approve-call","primary small",'data-id="'+c.id+'"')+
+    (c.can_allow_workspace?button("Allow for this chat","allow-workspace","small",'data-id="'+c.id+'"'):"")+
+    button("Deny","deny-call","small",'data-id="'+c.id+'"')+'</div>'+
+    (c.can_allow_workspace?'<p class="hint">Allow for this chat covers granted repository cloning and file creation or replacement, including future turns. Repository deletion, web requests and sending messages still require individual approval.</p>':""):"")+'</div>';
 }
 function filesScreen(){
  return '<main class="content"><div class="space"><div><p class="eyebrow">Private workspace</p><h1>Your files.</h1><p class="lede">Files and cloned repositories that agents with file tools can use in your conversations. Other users cannot see them.</p></div>'+
@@ -338,8 +345,9 @@ document.addEventListener("click",async event=>{
    case "new-chat":screen="chat";chatData=null;chatId=null;render();break;
    case "cancel-run":btn.disabled=true;await api("/api/chats/"+chatId+"/cancel",{method:"POST"});if(!live.has(chatId))await reloadChat(chatId);break;
    case "retry":await streamRun(chatId,"retry");break;
-   case "approve-call":case "deny-call":{const chat=chatId;btn.disabled=true;
-    const d=await api("/api/tool-calls/"+id+"/decision",{method:"POST",body:JSON.stringify({approve:action==="approve-call"})});
+   case "revoke-workspace":{const chat=chatId;btn.disabled=true;await api("/api/chats/"+chat+"/workspace-approval/revoke",{method:"POST"});await reloadChat(chat);break;}
+   case "approve-call":case "allow-workspace":case "deny-call":{const chat=chatId;btn.disabled=true;
+    const d=await api("/api/tool-calls/"+id+"/decision",{method:"POST",body:JSON.stringify({approve:action!=="deny-call",allow_workspace:action==="allow-workspace"})});
     if(d.remaining)await reloadChat(chat);else await streamRun(chat,"resume");break;}
    case "delete-file":if(confirm("Permanently delete "+btn.dataset.path+"?")){await api("/api/files?path="+encodeURIComponent(btn.dataset.path),{method:"DELETE"});await loadFiles();}break;
    case "start-agent":await startAgent(id);break;

@@ -47,7 +47,7 @@ def scenario(page, base_url, model):
     if not REAL:
         for box in page.locator("[data-tool]").all(): box.check()
     elif os.getenv("MALLARDBOT_E2E_CLONE"):
-        for name in ("git_clone", "read_file", "list_files"):
+        for name in ("git_clone", "read_file", "list_files", "write_file"):
             page.locator(f'[data-tool="{name}"]').check()
     shot("agent-tools")
     page.locator('#agent-form button[type="submit"]').click()
@@ -67,12 +67,19 @@ def scenario(page, base_url, model):
         if os.getenv("MALLARDBOT_E2E_CLONE"):
             send("Clone https://github.com/octocat/Hello-World using the git_clone tool. Actually call the tool now, do not give me commands.")
             expect(page.locator(".tool-card.pending", has_text="Clone GitHub repositories")).to_be_visible(timeout=180000)
-            page.locator(".tool-card.pending button[data-action=approve-call]").click()
+            page.locator(".tool-card.pending button[data-action=allow-workspace]").click()
+            expect(page.locator(".approval-banner")).to_be_visible(timeout=120000)
             expect(page.locator(".tool-card.done", has_text="Clone GitHub repositories")).to_be_visible(timeout=120000)
             expect(page.locator(".tool-card.done", has_text="Clone GitHub repositories")).to_contain_text("Cloned https://github.com/octocat/Hello-World.git")
+            expect(page.locator("#message-form textarea")).to_be_enabled(timeout=180000)
+            send("Read repositories/octocat/hello-world/README using read_file, then use write_file to save a summary in clone-summary.txt. Perform both tool calls without asking me again.")
+            expect(page.locator(".tool-card.done", has_text="Read workspace files")).to_be_visible(timeout=180000)
+            expect(page.locator(".tool-card.done", has_text="Write workspace files")).to_be_visible(timeout=180000)
+            expect(page.locator(".tool-card.pending")).to_have_count(0)
             nav("files")
+            expect(page.get_by_text("clone-summary.txt", exact=True)).to_be_visible()
             expect(page.get_by_text("repositories/octocat/hello-world/README", exact=True)).to_be_visible()
-            ok("real model requested clone; approval executed Git and Files shows checkout")
+            ok("real model cloned, read and wrote summary without repeat approval")
     else:
         send("Hello")
         expect(last).to_have_text("Confirmed local model response")
@@ -108,6 +115,19 @@ def scenario(page, base_url, model):
         page.locator(".tool-card.pending button[data-action=deny-call]").click()
         expect(page.locator(".tool-card.denied", has_text="Clone GitHub repositories")).to_be_visible()
         ok("Git clone tool is visible and approval-gated")
+        send('TOOL write_file {"path":"notes.txt","content":"updated"}')
+        expect(page.locator(".tool-card.pending .tool-diff")).to_contain_text("-<b>duck</b>")
+        expect(page.locator(".tool-card.pending .tool-diff")).to_contain_text("+updated")
+        page.locator(".tool-card.pending button[data-action=allow-workspace]").click()
+        expect(page.locator(".approval-banner")).to_be_visible()
+        expect(last).to_contain_text("Saved notes.txt")
+        send('TOOL write_file {"path":"notes.txt","content":"<b>duck</b>"}')
+        expect(last).to_contain_text("Saved notes.txt")
+        expect(page.locator(".tool-card.pending")).to_have_count(0)
+        page.locator('button[data-action="revoke-workspace"]').click()
+        expect(page.locator(".approval-banner")).to_have_count(0)
+        ok("approval preview, allow workspace for chat, automatic follow-up and revoke")
+
         nav("files"); expect(page.locator(".listrow strong", has_text="notes.txt")).to_be_visible()
         with page.expect_download() as d: page.get_by_role("link", name="Download").click()
         assert Path(d.value.path()).read_text() == "<b>duck</b>"

@@ -59,3 +59,9 @@ Acceptance: a tool-enabled agent can actually clone a public GitHub repository a
 - [x] Workspace quotas, staged checkout, URL allowlist, approval and isolation tests.
 - [x] Preserve repository metadata in backups.
 - [ ] Private repository authentication, branch/status/diff tools and isolated command execution.
+
+### Conversation approvals and action transparency
+- [x] Allow once or grant workspace clone/write actions for the current chat; revoke and audit.
+- [x] Explicit action purpose, destination, exact arguments, write diff and execution status.
+- [x] Read/list tools proceed without conversational permission.
+- [x] Scope isolation, per-call external/destructive approval, browser and API coverage.

@@ -1,6 +1,7 @@
 """Persistent database schema and application-owned configuration."""
 import os
 import time
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, create_engine, event, false, inspect, text
@@ -27,11 +28,17 @@ if IS_SQLITE:
 else:
     def _clean(row):
         clean = lambda v: v.replace("\x00", "") if isinstance(v, str) else v
-        return {k: clean(v) for k, v in row.items()} if isinstance(row, dict) else tuple(map(clean, row))
+        return {k: clean(v) for k, v in row.items()} if isinstance(row, Mapping) else tuple(map(clean, row))
     @event.listens_for(engine, "before_cursor_execute", retval=True)
     def strip_nul(conn, cursor, statement, parameters, context, executemany):
         # PostgreSQL text cannot hold NUL, which model output and pasted text may contain.
-        return statement, [_clean(p) for p in parameters] if executemany else _clean(parameters or {})
+        # SQLAlchemy insertmanyvalues may report executemany=True even though
+        # it has flattened rows into one named parameter mapping.
+        if isinstance(parameters, Mapping):
+            return statement, _clean(parameters)
+        if executemany and parameters and isinstance(parameters[0], (Mapping, tuple, list)):
+            return statement, [_clean(row) for row in parameters]
+        return statement, _clean(parameters or {})
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 
 def now():
@@ -89,6 +96,7 @@ class Chat(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     agent_id: Mapped[int] = mapped_column(ForeignKey("agents.id"))
+    workspace_auto_tools: Mapped[str] = mapped_column(String(100), default="", server_default="")
     title: Mapped[str] = mapped_column(String(160), default="New conversation")
     created_at: Mapped[datetime] = mapped_column(DateTime(), default=now)
 
@@ -143,6 +151,7 @@ class ToolCall(Base):
     message_id: Mapped[int] = mapped_column(ForeignKey("messages.id", ondelete="CASCADE"), index=True)
     tool: Mapped[str] = mapped_column(String(60))
     arguments: Mapped[str] = mapped_column(Text(), default="{}")
+    scope_approved: Mapped[bool] = mapped_column(Boolean(), default=False, server_default=false())
     status: Mapped[str] = mapped_column(String(16), default="pending")
     result: Mapped[str] = mapped_column(Text(), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(), default=now)

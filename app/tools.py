@@ -373,13 +373,16 @@ class Tool:
 # Not a checkbox: it exists for an agent once an administrator picks its handoff targets. The runner carries it out.
 HAND_OFF = Tool("hand_off", "Hand off to another agent", "Pass this conversation to a more suitable agent, which then answers the user. Call it alone, with no other tool.", HandoffArgs, False, None)
 
+# Explicit allowlist: new tools are never automatically covered.
+WORKSPACE_AUTO_TOOLS = frozenset({"git_clone", "write_file"})
+
 REGISTRY = {t.name: t for t in (
     Tool("current_time", "Current time", "Get the current date and time in UTC.", NoArgs, False, _time),
-    Tool("list_files", "List workspace files", "List files in the user's workspace.", NoArgs, False, _list),
-    Tool("read_file", "Read workspace files", "Read a text file from the user's workspace.", PathArgs, False, _read),
-    Tool("write_file", "Write workspace files", "Create or replace a text file in the user's workspace. The user must approve.", WriteArgs, True, _write),
+    Tool("list_files", "List workspace files", "List files in the user's workspace. No additional approval is needed.", NoArgs, False, _list),
+    Tool("read_file", "Read workspace files", "Read a text file from the user's workspace. No additional approval is needed.", PathArgs, False, _read),
+    Tool("write_file", "Write workspace files", "Create or replace a text file in the user's workspace. Call the tool; the app handles any required approval.", WriteArgs, True, _write),
     Tool("fetch_url", "Fetch web pages", "Fetch a public web page as text. The user must approve.", UrlArgs, True, _fetch),
-    Tool("git_clone", "Clone GitHub repositories", "Actually clone a public GitHub repository into the user workspace. Requires approval. Use this when asked to clone, not just describe a command.", CloneArgs, True, _clone),
+    Tool("git_clone", "Clone GitHub repositories", "Actually clone a public GitHub repository into the user workspace. The app handles any required approval. Use this when asked to clone, not just describe a command.", CloneArgs, True, _clone),
     Tool("git_remove", "Remove cloned repositories", "Delete a local cloned repository and all local changes. Requires approval. Does not modify GitHub.", PathArgs, True, _remove_repo),
     Tool("send_message", "Send messages", "Send a message to a destination the administrator configured. The user must approve.", SendArgs, True, _send),
 )}
