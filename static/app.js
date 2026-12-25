@@ -105,7 +105,7 @@ function agentEditor(){
  '<div class="field"><label>Model identifier</label><div class="inline"><input name="model" list="model-options" required value="'+esc(a.model)+'" placeholder="llama3.2"><button type="button" class="button" data-action="discover-agent">Discover</button></div><datalist id="model-options">'+discovered.map(m=>'<option value="'+esc(m)+'"></option>').join("")+'</datalist><p class="hint">Type a model name or discover installed models from this provider.</p></div>'+
  '<div class="field"><label>System instructions</label><textarea name="instructions" required rows="7">'+esc(a.instructions)+'</textarea></div>'+
  '<div class="field"><label>Temperature (0–2)</label><input type="number" step="0.1" min="0" max="2" name="temperature" value="'+a.temperature+'"></div>'+
- '<fieldset class="field tools"><legend>Tools</legend><p class="hint">Off by default. Your model must support tool calling. Tools marked “asks first” need the user’s approval every time.</p>'+
+ '<fieldset class="field tools"><legend>Tools</legend><p class="hint">Off by default. Enable Clone GitHub repositories and the file tools for repository work. Your model must support tool calling. Tools marked “asks first” need the user’s approval every time.</p>'+
  tools.map(t=>'<label class="checklabel"><input type="checkbox" data-tool="'+esc(t.name)+'" '+(a.tools.includes(t.name)?"checked":"")+'> '+esc(t.label)+(t.needs_approval?' <span class="pill">Asks first</span>':"")+'</label>').join("")+'</fieldset>'+
  (others.length?'<fieldset class="field tools"><legend>Can hand off to</legend><p class="hint">The agent may pass a conversation to these agents without asking. Each uses its own model connection and tools, and sees the conversation.</p>'+
  others.map(o=>'<label class="checklabel"><input type="checkbox" data-handoff="'+o.id+'" '+(a.handoffs.includes(o.id)?"checked":"")+'> '+esc(o.name)+(o.enabled?"":" (paused)")+'</label>').join("")+'</fieldset>':"")+
@@ -161,7 +161,7 @@ function toolCard(c){
   (pending?'<div class="actions">'+button("Approve","approve-call","primary small",'data-id="'+c.id+'"')+button("Deny","deny-call","small",'data-id="'+c.id+'"')+'</div>':"")+'</div>';
 }
 function filesScreen(){
- return '<main class="content"><div class="space"><div><p class="eyebrow">Private workspace</p><h1>Your files.</h1><p class="lede">Text files that agents with file tools can use in your conversations. Other users cannot see them.</p></div>'+
+ return '<main class="content"><div class="space"><div><p class="eyebrow">Private workspace</p><h1>Your files.</h1><p class="lede">Files and cloned repositories that agents with file tools can use in your conversations. Other users cannot see them.</p></div>'+
  '<label class="button primary" for="file-upload">＋ Add text files</label><input id="file-upload" type="file" multiple class="visually-hidden"></div>'+
  (files.length?'<div class="panel">'+files.map(f=>'<div class="listrow"><div><strong>'+esc(f.path)+'</strong><p>'+(f.size<1024?f.size+" bytes":(f.size/1024).toFixed(1)+" KB")+'</p></div><div class="actions">'+
   '<a class="button small" download="'+esc(f.path.split("/").pop())+'" href="/api/files/content?path='+encodeURIComponent(f.path)+'">Download</a>'+button("Delete","delete-file","small danger",'data-path="'+esc(f.path)+'"')+'</div></div>').join("")+'</div>':

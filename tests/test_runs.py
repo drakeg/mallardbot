@@ -147,3 +147,22 @@ def test_restart_recovers_runs_and_keeps_approvals(env):
     o.call("POST", f"/api/tool-calls/{call['id']}/decision", json={"approve": True})
     assert o.run(f"/api/chats/{paused}/resume")[-1]["status"] == "completed"
     assert o.http.get("/api/files/content", params={"path": "after.txt"}).text == "survived"
+
+def test_git_clone_permission_and_approval(env):
+    o = env.owner
+    chat = o.chat(env.plain["id"])
+    o.send(chat, tool("git_clone", url="https://github.com/octocat/Hello-World"))
+    assert o.calls(chat)[0]["status"] == "denied"
+    chat = o.chat(env.tooled["id"])
+    assert o.send(chat, tool("git_clone", url="https://github.com/octocat/Hello-World"))[-1]["status"] == "awaiting_approval"
+    call = o.calls(chat)[0]
+    assert call["status"] == "pending"
+    assert "No code is run" in call["note"]
+    o.call("POST", f"/api/tool-calls/{call['id']}/decision", json={"approve": False})
+    o.run(f"/api/chats/{chat}/resume")
+    assert o.calls(chat)[0]["status"] == "denied"
+    assert o.send(chat, tool("git_clone", url="file:///tmp/private"))[-1]["status"] == "awaiting_approval"
+    call = o.calls(chat)[-1]
+    o.call("POST", f"/api/tool-calls/{call['id']}/decision", json={"approve": True})
+    o.run(f"/api/chats/{chat}/resume")
+    assert o.calls(chat)[-1]["status"] == "error"

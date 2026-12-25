@@ -19,7 +19,7 @@ Acceptance: authenticated user can give an agent an explicit limited tool grant;
 - [x] Safe workspace files and URL fetch tools with tests
 - [x] Agent routing, tool output transcript, bounded context and retries
 - [x] Polished mobile navigation and browser E2E tests
-- [ ] Verify tool calling with a real model (scripted server only so far)
+- [x] Verify tool calling with a real model (Ollama qwen3:4b cloned Hello-World through the browser after approval)
 
 ## Sprint 2 — Scheduling, channels and multi-agent collaboration
 Acceptance: time-triggered actions are persisted, can be disabled and resume correctly after restart.
@@ -42,7 +42,7 @@ Acceptance: SMB can install, create users, connect private models, and complete 
 ### Sprint 3 increment — Provider reliability
 - [x] Distinguish authentication, timeout, unsupported listing and malformed response errors.
 - [x] Deduplicate model IDs and identify the tested provider in the UI.
-- [ ] Validate live tool calling and browser deployment.
+- [x] Validate live tool calling and browser deployment (Git clone browser smoke, LAN Docker health).
 
 ### Private agent memory increment
 - [x] Per-user, per-agent persistent memory with edit and clear controls.
@@ -52,3 +52,10 @@ Acceptance: SMB can install, create users, connect private models, and complete 
 - [x] Original duck avatars, persistent selection, dashboard and chat integration.
 - [x] Idle and response animations with reduced-motion support.
 - [ ] Expanded expressions, accessories, theme controls and activity dashboard.
+
+### Action-capable agents increment
+Acceptance: a tool-enabled agent can actually clone a public GitHub repository after user approval, inspect its files, and remove a clone with separate approval.
+- [x] Typed clone and removal tools, no raw shell or host mounts.
+- [x] Workspace quotas, staged checkout, URL allowlist, approval and isolation tests.
+- [x] Preserve repository metadata in backups.
+- [ ] Private repository authentication, branch/status/diff tools and isolated command execution.

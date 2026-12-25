@@ -25,6 +25,10 @@ def saved(tmp_path_factory):
     owner.call("PUT", "/api/files", json={"path": "notes/a b.txt", "content": "duck"})
     owner.call("POST", "/api/schedules", 201, json={"name": "Daily", "agent_id": agent, "prompt": "Hi", "at_time": "08:00", "days": [0], "timezone": "America/New_York"})
     owner.call("POST", "/api/connectors", 201, json={"name": "Hook", "kind": "slack", "url": "https://hooks.example.test/x"})
+    repo = data / "workspaces/1/repositories/example/project"
+    (repo / ".git").mkdir(parents=True)
+    (repo / ".git/HEAD").write_text("ref: refs/heads/main")
+    (repo / "README.md").write_text("example")
     file = tmp_path_factory.mktemp("out") / "backup.tar.gz"
     backup(data, server.database, "create", file)
     yield type("Saved", (), dict(file=file, model=model, agent=agent, chat=chat, data=data, url=server.database, server=server))
@@ -40,7 +44,8 @@ def test_restore_gives_a_working_installation(saved, tmp_path):
     data, url = empty(tmp_path)
     first = Server(data, url); first.kill()  # A container that was started but never claimed.
     r = backup(data, url, "restore", "-", input=saved.file.read_bytes())
-    assert b"1 accounts, 1 conversations, 1 workspace files" in r.stderr
+    assert b"1 accounts, 1 conversations, 3 workspace files" in r.stderr
+    assert (data / "workspaces/1/repositories/example/project/.git/HEAD").read_text() == "ref: refs/heads/main"
     server = Server(data, url)
     try:
         owner = User(server, "/api/login", OWNER)

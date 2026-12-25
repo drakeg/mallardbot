@@ -468,6 +468,8 @@ def call_json(t, user_id):
             if tools.safe_path(user_id, arguments["path"]).exists(): note = "This replaces an existing file."
         except tools.ToolError:
             pass
+    if t.status == "pending" and t.tool == "git_clone": note = "Downloads a public repository into your private workspace. No code is run."
+    if t.status == "pending" and t.tool == "git_remove": note = "Permanently deletes this local clone and any local changes."
     return {"id": t.id, "tool": t.tool, "arguments": arguments, "status": t.status, "result": t.result, "note": note}
 
 @app.get("/api/chats/{chat_id}")

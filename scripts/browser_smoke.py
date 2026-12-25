@@ -46,6 +46,9 @@ def scenario(page, base_url, model):
     assert page.locator("[data-tool]:checked").count() == 0
     if not REAL:
         for box in page.locator("[data-tool]").all(): box.check()
+    elif os.getenv("MALLARDBOT_E2E_CLONE"):
+        for name in ("git_clone", "read_file", "list_files"):
+            page.locator(f'[data-tool="{name}"]').check()
     shot("agent-tools")
     page.locator('#agent-form button[type="submit"]').click()
     expect(page.get_by_text("QA Assistant")).to_be_visible(timeout=12000)
@@ -61,6 +64,15 @@ def scenario(page, base_url, model):
         send("Reply with BROWSER_MODEL_OK, no other text.")
         expect(last).to_contain_text("BROWSER_MODEL_OK", timeout=180000)
         ok("chat with real model")
+        if os.getenv("MALLARDBOT_E2E_CLONE"):
+            send("Clone https://github.com/octocat/Hello-World using the git_clone tool. Actually call the tool now, do not give me commands.")
+            expect(page.locator(".tool-card.pending", has_text="Clone GitHub repositories")).to_be_visible(timeout=180000)
+            page.locator(".tool-card.pending button[data-action=approve-call]").click()
+            expect(page.locator(".tool-card.done", has_text="Clone GitHub repositories")).to_be_visible(timeout=120000)
+            expect(page.locator(".tool-card.done", has_text="Clone GitHub repositories")).to_contain_text("Cloned https://github.com/octocat/Hello-World.git")
+            nav("files")
+            expect(page.get_by_text("repositories/octocat/hello-world/README", exact=True)).to_be_visible()
+            ok("real model requested clone; approval executed Git and Files shows checkout")
     else:
         send("Hello")
         expect(last).to_have_text("Confirmed local model response")
@@ -90,6 +102,12 @@ def scenario(page, base_url, model):
         expect(last).to_contain_text("Saved notes.txt")
         expect(last).to_contain_text("denied")
         ok("approval survives reload; approve and deny")
+        send('TOOL git_clone {"url":"https://github.com/octocat/Hello-World"}')
+        expect(page.locator(".tool-card.pending", has_text="Clone GitHub repositories")).to_be_visible()
+        expect(page.get_by_text("Downloads a public repository", exact=False)).to_be_visible()
+        page.locator(".tool-card.pending button[data-action=deny-call]").click()
+        expect(page.locator(".tool-card.denied", has_text="Clone GitHub repositories")).to_be_visible()
+        ok("Git clone tool is visible and approval-gated")
         nav("files"); expect(page.locator(".listrow strong", has_text="notes.txt")).to_be_visible()
         with page.expect_download() as d: page.get_by_role("link", name="Download").click()
         assert Path(d.value.path()).read_text() == "<b>duck</b>"

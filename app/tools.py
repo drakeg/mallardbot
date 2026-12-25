@@ -8,6 +8,10 @@ import ipaddress
 import os
 import re
 import secrets
+import shutil
+import signal
+import tempfile
+from pathlib import Path
 import socket
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -18,8 +22,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from .db import DATA_DIR
 
 MAX_FILE_BYTES = 1_000_000
-MAX_WORKSPACE_BYTES = 50_000_000
-MAX_WORKSPACE_FILES = 500
+MAX_WORKSPACE_BYTES = 100_000_000
+MAX_WORKSPACE_FILES = 5000
 MAX_RESULT_CHARS = 20_000
 MAX_FETCH_BYTES = 1_000_000
 FETCH_TIMEOUT = 20
@@ -36,28 +40,56 @@ def workspace(user_id: int):
     root.mkdir(parents=True, exist_ok=True)
     return root.resolve()
 
+def visible_path(parts):
+    # Hidden project files such as .github and .gitignore are useful, but Git
+    # internals and temporary files are never exposed through ordinary tools.
+    repo = len(parts) >= 4 and parts[0] == "repositories"
+    return len(parts) <= (20 if repo else 6) and all(
+        SEGMENT.fullmatch(p) or (repo and p.startswith(".") and
+        p.lower() != ".git" and not p.startswith((".tmp-", ".clone-")) and SEGMENT.fullmatch(p[1:]))
+        for p in parts
+    )
+
 def safe_path(user_id: int, path: str):
     parts = path.split("/")
-    # A segment cannot start with a dot, so "..", hidden files and absolute paths never match.
-    if len(parts) > 6 or not all(SEGMENT.fullmatch(p) for p in parts):
-        raise ToolError("Invalid path. Use a relative path of letters, numbers, spaces, dots, dashes and underscores.")
+    if not visible_path(parts):
+        raise ToolError("Invalid path. Use a relative workspace path; Git metadata is private.")
     root = workspace(user_id)
     target = root.joinpath(*parts)
-    if not target.resolve().is_relative_to(root) or target.is_symlink():
-        raise ToolError("Path is outside your workspace")
+    if not target.resolve().is_relative_to(root) or any(root.joinpath(*parts[:i]).is_symlink() for i in range(1, len(parts)+1)):
+        raise ToolError("Path is outside your workspace or is a symbolic link")
     return target
 
 def list_files(user_id: int):
     root = workspace(user_id)
     found = []
     for folder, dirs, names in os.walk(root, followlinks=False):
-        dirs.sort()
+        dirs[:] = sorted(d for d in dirs if visible_path((Path(folder)/d).relative_to(root).parts) and not (Path(folder)/d).is_symlink())
         for name in sorted(names):
-            full = os.path.join(folder, name)
-            if name.startswith(".") or os.path.islink(full):
+            full = Path(folder)/name
+            parts = full.relative_to(root).parts
+            if not visible_path(parts) or full.is_symlink() or not full.is_file():
                 continue
-            found.append({"path": os.path.relpath(full, root).replace(os.sep, "/"), "size": os.path.getsize(full)})
+            found.append({"path": "/".join(parts), "size": full.stat().st_size})
     return found
+
+def workspace_usage(root):
+    count, size = 0, 0
+    for folder, dirs, names in os.walk(root, followlinks=False):
+        for name in names:
+            if (Path(folder)/name).is_symlink(): continue
+            try:
+                stat = (Path(folder)/name).lstat()
+            except FileNotFoundError:
+                continue
+            count += 1
+            size += stat.st_size
+    return count, size
+
+def check_quota(root, extra_count=0, extra_size=0):
+    count, size = workspace_usage(root)
+    if count + extra_count > MAX_WORKSPACE_FILES or size + extra_size > MAX_WORKSPACE_BYTES:
+        raise ToolError("Workspace capacity exceeded (including repository metadata). Remove unneeded files or repositories.")
 
 def read_file(user_id: int, path: str) -> str:
     target = safe_path(user_id, path)
@@ -75,9 +107,8 @@ def write_file(user_id: int, path: str, content: str) -> int:
     data = content.encode("utf-8", "replace")
     if len(data) > MAX_FILE_BYTES:
         raise ToolError("File is larger than the 1 MB limit")
-    others = [f for f in list_files(user_id) if f["path"] != path]
-    if len(others) >= MAX_WORKSPACE_FILES or sum(f["size"] for f in others) + len(data) > MAX_WORKSPACE_BYTES:
-        raise ToolError("Workspace is full. Delete some files first.")
+    existing = target.stat().st_size if target.is_file() else 0
+    check_quota(workspace(user_id), 0 if target.is_file() else 1, len(data) - existing)
     temp = target.parent / f".tmp-{secrets.token_hex(8)}"
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -193,6 +224,91 @@ async def fetch_url(url: str) -> str:
     except (httpx.HTTPError, httpx.InvalidURL, TimeoutError, OSError, ValueError):
         raise ToolError("The page could not be fetched")
 
+# --- Public GitHub repository actions ---------------------------------------
+
+GITHUB_REPO = re.compile(r"https://github\.com/([A-Za-z0-9][A-Za-z0-9-]{0,99})/([A-Za-z0-9_][A-Za-z0-9_.-]{0,99})/?")
+CLONE_TIMEOUT = 90
+
+def repo_location(url):
+    match = GITHUB_REPO.fullmatch(url)
+    if not match:
+        raise ToolError("Use a public GitHub HTTPS repository URL, without credentials or extra parameters.")
+    owner, name = match.groups()
+    if name.endswith(".git"):
+        name = name[:-4]
+    if not name or name in (".", "..") or name.lower() == ".git":
+        raise ToolError("Invalid repository name")
+    return f"https://github.com/{owner}/{name}.git", f"repositories/{owner.lower()}/{name.lower()}"
+
+async def clone_repository(user_id, url):
+    canonical, relative = repo_location(url)
+    root = workspace(user_id)
+    target = safe_path(user_id, relative)
+    if target.exists():
+        raise ToolError(f"{relative} already exists. Nothing was overwritten.")
+    check_quota(root)
+    git = shutil.which("git")
+    if not git:
+        raise ToolError("Git is not installed on the MallardBot server.")
+    stage = Path(tempfile.mkdtemp(prefix=".clone-", dir=root))
+    process = None
+    try:
+        _, ip = await public_target(canonical)
+        address = f"[{ip}]" if ":" in ip else ip
+        # No ambient SSH keys, credential helpers, proxy or Git configuration.
+        env = {"PATH": os.defpath, "HOME": str(stage), "LC_ALL": "C",
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/false"}
+        async with asyncio.timeout(CLONE_TIMEOUT):
+            process = await asyncio.create_subprocess_exec(git,
+                "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
+                "-c", "http.followRedirects=false", "-c", f"http.curloptResolve=github.com:443:{address}",
+                "-c", "core.hooksPath=/dev/null", "-c", "core.symlinks=false",
+                "clone", "--depth=1", "--no-tags", "--no-recurse-submodules", "--template=",
+                "--", canonical, str(stage / "repo"), env=env, cwd=stage,
+                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
+            while process.returncode is None:
+                check_quota(root)
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=.25)
+                except TimeoutError:
+                    continue
+            if process.returncode:
+                raise ToolError("Git clone failed. Check that the repository is public, exists, and is reachable. Redirects are not allowed.")
+        check_quota(root)
+        if not (stage / "repo" / ".git").is_dir():
+            raise ToolError("Git did not create a repository.")
+        target = safe_path(user_id, relative)
+        if target.exists():
+            raise ToolError(f"{relative} already exists. Nothing was overwritten.")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # Atomic publish on the same volume, after successful clone only.
+        os.rename(stage / "repo", target)
+        return f"Cloned {canonical} into {relative}. Use list_files and read_file to inspect it. Shallow clone of the default branch; no submodules or code execution."
+    except TimeoutError:
+        raise ToolError("Repository clone timed out.")
+    except OSError:
+        raise ToolError("Could not clone into the workspace.")
+    finally:
+        if process is not None and process.returncode is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            await process.wait()
+        shutil.rmtree(stage, ignore_errors=True)
+
+def remove_repository(user_id, path):
+    parts = path.split("/")
+    if len(parts) != 3 or parts[0] != "repositories":
+        raise ToolError("Use the exact repositories/owner/repo folder.")
+    target = safe_path(user_id, path)
+    if not (target / ".git").is_dir():
+        raise ToolError("Managed repository not found.")
+    shutil.rmtree(target)
+    return f"Removed {path} and its local changes. The remote repository was not changed."
+
 # --- Registry --------------------------------------------------------------
 
 class Args(BaseModel):
@@ -205,6 +321,9 @@ class WriteArgs(PathArgs):
     content: str = Field(max_length=200_000, description="Complete new file content")
 class UrlArgs(Args):
     url: str = Field(min_length=8, max_length=2000, description="Full public http(s) URL")
+
+class CloneArgs(Args):
+    url: str = Field(min_length=8, max_length=300, description="Public GitHub HTTPS repository URL, for example https://github.com/owner/repo")
 
 class HandoffArgs(Args):
     agent: str = Field(max_length=100, description="Name of the agent to hand the conversation to")
@@ -228,6 +347,12 @@ async def _write(user_id, args):
     return f"Saved {args.path} ({write_file(user_id, args.path, args.content)} bytes)"
 async def _fetch(user_id, args):
     return await fetch_url(args.url)
+
+async def _clone(user_id, args):
+    return await clone_repository(user_id, args.url)
+
+async def _remove_repo(user_id, args):
+    return remove_repository(user_id, args.path)
 
 @dataclass(frozen=True)
 class Tool:
@@ -254,5 +379,7 @@ REGISTRY = {t.name: t for t in (
     Tool("read_file", "Read workspace files", "Read a text file from the user's workspace.", PathArgs, False, _read),
     Tool("write_file", "Write workspace files", "Create or replace a text file in the user's workspace. The user must approve.", WriteArgs, True, _write),
     Tool("fetch_url", "Fetch web pages", "Fetch a public web page as text. The user must approve.", UrlArgs, True, _fetch),
+    Tool("git_clone", "Clone GitHub repositories", "Actually clone a public GitHub repository into the user workspace. Requires approval. Use this when asked to clone, not just describe a command.", CloneArgs, True, _clone),
+    Tool("git_remove", "Remove cloned repositories", "Delete a local cloned repository and all local changes. Requires approval. Does not modify GitHub.", PathArgs, True, _remove_repo),
     Tool("send_message", "Send messages", "Send a message to a destination the administrator configured. The user must approve.", SendArgs, True, _send),
 )}
