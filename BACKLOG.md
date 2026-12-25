@@ -9,7 +9,7 @@
 | Done | Streaming | Server-delivered incremental response, cancellation and retry |
 | Done | Tool registry / approvals | No risky agent action executes without a user-granted scope |
 | Done | Agent tool workflows | File read/write, URL fetch and explicit approval audit |
-| P1 | Real-model tool check | qwen3 or similar completes a write with approval |
+| Done | Real-model tool check | qwen3:4b completed real Git clone after approval |
 | Done | Agent memory | User-visible, editable and deletable memory per agent |
 | P1 | Provider health tests | Detect schema quirks, model list fallback, retry and timeout UX |
 | Done | Mobile UX | Conversation picker, responsive settings and touch targets |
@@ -23,8 +23,11 @@
 | P2 | Distribution | Signed desktop wrapper and installable PWA |
 | P3 | SMB commercialization | Workflow-specific templates, customer interviews, pricing pilot |
 
-Provider reliability increment: discovery diagnostics and model-list validation implemented; live tool calling and broader compatibility remain open.
+Provider reliability increment: discovery diagnostics and model-list validation implemented; live Git tool calling verified with qwen3:4b; broader compatibility remains open.
 
 - Flock: richer state-specific expressions, customizable colors and accessories, optional animation toggle, light theme and live activity overview.
 
 - PostgreSQL future major upgrades: validate migration and rollback on a separate volume before changing the supported image major.
+
+- P0: Action-capable agents — public GitHub cloning and workspace inspection (current increment); next: GitHub authentication, branch/status/diff/commit workflows and isolated allowlisted command execution with explicit permission, time/resource limits and audit.
+- P1: General connector/MCP capabilities with per-agent grants, user approval, scoped credentials, and action results.

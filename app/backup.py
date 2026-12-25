@@ -23,7 +23,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import DateTime, MetaData, func, inspect, select, text
 from .db import DATA_DIR, IS_SQLITE, LOCK_BOOTSTRAP, LOCK_MIGRATE, Base, alembic_config, check_adoptable, exclusive, maintenance_engine, upgrade
 from .security import KEY_PATH
-from .tools import SEGMENT
+from .tools import visible_path
 
 FORMAT = 1
 DATABASE, KEY, MANIFEST = "database.jsonl", "encryption.key", "manifest.json"
@@ -58,7 +58,13 @@ def valid_member(name):
     parts = name.split("/")
     if name in (DATABASE, KEY, MANIFEST):
         return True
-    return parts[0] == "workspaces" and 3 <= len(parts) <= 8 and re.fullmatch(r"[0-9]{1,10}", parts[1]) and all(SEGMENT.fullmatch(p) for p in parts[2:])
+    if not (parts[0] == "workspaces" and len(parts) >= 3 and re.fullmatch(r"[0-9]{1,10}", parts[1])):
+        return False
+    # Git metadata and tracked dotfiles must survive backups. Extraction still
+    # forbids traversal, absolute paths, symlinks and special archive entries.
+    if len(parts) >= 6 and parts[2] == "repositories":
+        return all(p not in ("", ".", "..") and "\\" not in p and "\x00" not in p for p in parts[3:])
+    return visible_path(parts[2:])
 
 def row_secrets(table, row):
     column = {"providers": "encrypted_key", "connectors": "encrypted_secret"}.get(table)
@@ -102,7 +108,7 @@ def create(out):
         add(tar, DATABASE, rows, size)
         if key: add(tar, KEY, io.BytesIO(key), len(key))
         for folder, dirs, names in os.walk(WORKSPACES, followlinks=False):
-            dirs.sort()
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".clone-"))
             for name in sorted(names):
                 path = Path(folder, name)
                 member = path.relative_to(DATA_DIR).as_posix()

@@ -1,7 +1,7 @@
 # MallardBot
 
 <!-- madmallard-badges:start -->
-![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white) ![Docker Compose](https://img.shields.io/badge/Docker%20Compose-2496ED?logo=docker&logoColor=white) ![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white) ![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white) ![Docker Compose](https://img.shields.io/badge/Docker%20Compose-2496ED?logo=docker&logoColor=white) ![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white) ![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white) [![Git](https://img.shields.io/badge/Git-F05032?logo=git&logoColor=white)](https://git-scm.com/) [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 
 [![ci](https://github.com/drakeg/mallardbot/actions/workflows/ci.yml/badge.svg)](https://github.com/drakeg/mallardbot/actions/workflows/ci.yml) [![License](https://img.shields.io/github/license/drakeg/mallardbot)](https://github.com/drakeg/mallardbot/blob/HEAD/LICENSE) [![Issues](https://img.shields.io/github/issues/drakeg/mallardbot)](https://github.com/drakeg/mallardbot/issues) [![Pull requests](https://img.shields.io/github/issues-pr/drakeg/mallardbot)](https://github.com/drakeg/mallardbot/pulls)
 <!-- madmallard-badges:end -->
@@ -21,7 +21,7 @@ Your agents. Your models. Your control.
 - Configurable multi-agent profiles with independently selected providers and models
 - Persistent private conversations with per-chat ownership checks and model request routing
 - Streaming responses with stop, retry and regenerate; a response keeps running if you close the tab
-- Agent tools, off by default: current time, list/read/write workspace files, fetch public web pages
+- Agent tools, off by default: current time, list/read/write workspace files, clone public GitHub repositories, fetch public web pages
 - Per-call approval for file writes and web requests, recorded in the audit log
 - Schedules: run an agent at set times or intervals, with retries, catch-up after downtime and a run history
 - Handoffs: an agent can pass a conversation to other agents an administrator chose
@@ -60,9 +60,10 @@ Edit an agent to grant tools. An agent with no grants cannot use any, and the mo
 | Tool | Runs |
 |---|---|
 | Current time, list files, read files | Automatically, once granted |
-| Write files, fetch web pages, send messages | Only after the chat's user approves that exact call |
+| Write files, clone/remove repositories, fetch web pages, send messages | Only after the chat's user approves that exact call |
 
-- Files live in `/data/workspaces/<user id>`: UTF-8 text only, 1 MB per file, 50 MB and 500 files per user. They are not encrypted at rest.
+- Files live in `/data/workspaces/<user id>`: Ordinary file tools support UTF-8 text up to 1 MB per file. Workspace capacity is 100 MB and 5,000 files per user, including Git metadata. They are not encrypted at rest.
+- To clone a repository, open Agents → Edit / mascot → Tools, enable **Clone GitHub repositories**, **List workspace files** and **Read workspace files**, and save. Ask the agent to clone a public GitHub HTTPS URL, approve the tool call, then inspect the files. Clones are shallow default-branch checkouts under `repositories/owner/repo` in your persistent workspace. Existing folders are never overwritten. Private repos, arbitrary hosts, submodules, full history, and running repository code are not supported yet. Git metadata is hidden from file tools but included in backups. Enable Remove cloned repositories only if desired; it requires approval and permanently deletes the local clone.
 - URL fetching reaches public addresses on ports 80 and 443 only. Private, loopback and cloud-metadata addresses are blocked, and a redirect to another site needs a new approval. It connects directly and does not use an outbound proxy.
 - Granting both file reading and web fetching lets a model put file contents in a URL. Check the full address before approving.
 - A turn stops after 8 model steps. After a server restart, unfinished responses are marked interrupted and pending approvals remain.
