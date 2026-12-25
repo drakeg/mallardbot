@@ -103,7 +103,7 @@ def test_05_password_change_logout_session_revocation():
 
 def test_06_model_discovery_diagnostics(monkeypatch):
     import httpx
-    from app import main
+
     class FakeClient:
         async def __aenter__(self): return self
         async def __aexit__(self, *args): pass
@@ -111,7 +111,7 @@ def test_06_model_discovery_diagnostics(monkeypatch):
             if isinstance(self.result, Exception): raise self.result
             return self.result
     fake = FakeClient()
-    monkeypatch.setattr(main.httpx, "AsyncClient", lambda **kwargs: fake)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: fake)
     url = "/api/providers/1/models"
     for status, data, expected in [(401, {}, "credentials"), (404, {}, "manually"), (200, [], "unsupported"), (200, {"data": None}, "unsupported")]:
         fake.result = httpx.Response(status, json=data, request=httpx.Request("GET", "http://localhost"))

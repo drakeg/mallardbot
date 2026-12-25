@@ -11,7 +11,9 @@
 | Done | Agent tool workflows | File read/write, URL fetch and explicit approval audit |
 | Done | Real-model tool check | qwen3:4b completed real Git clone after approval |
 | Done | Agent memory | User-visible, editable and deletable memory per agent |
-| P1 | Provider health tests | Detect schema quirks, model list fallback, retry and timeout UX |
+| Done | Provider health tests | Detect schema quirks, model list fallback, retry and timeout UX |
+| Done | MCP tool connections | Admin grants, per-call approval, both protocol generations |
+| P1 | MCP sign-in | OAuth and per-user tokens, so calls use the person's own access |
 | Done | Mobile UX | Conversation picker, responsive settings and touch targets |
 | Done | Scheduling | Persistent queue, retries, crash recovery, run history |
 | Done | Schedule notifications | Tell the user when a run fails or needs approval |
@@ -19,7 +21,7 @@
 | Done | Agent handoffs | Admin-chosen targets, provenance and audit |
 | P2 | Multi-agent channels | Shared work items across conversations |
 | Done | Outbound connectors | Webhook, Slack, Discord and email, with approval |
-| P2 | Inbound connectors | MCP, Telegram and Discord bots, webhook triggers |
+| P2 | Inbound connectors | Telegram and Discord bots, webhook triggers |
 | P2 | Distribution | Signed desktop wrapper and installable PWA |
 | P3 | SMB commercialization | Workflow-specific templates, customer interviews, pricing pilot |
 

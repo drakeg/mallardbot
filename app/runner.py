@@ -5,14 +5,15 @@ does not lose an answer. State is stored after every step. One app process only.
 """
 import asyncio
 import json
+import os
+import re
 import httpx
-from pydantic import ValidationError
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
-from . import connectors
-from .db import SessionLocal, Agent, AgentMemory, AgentHandoff, AgentTool, Audit, Chat, Message, Provider, Run, ToolCall, User
+from . import connectors, mcp
+from .db import SessionLocal, LOCK_BOOTSTRAP, exclusive, Agent, AgentMemory, AgentHandoff, AgentTool, Audit, Chat, Message, Provider, Run, ToolCall, User
 from .security import decrypt
-from .tools import HAND_OFF, MAX_RESULT_CHARS, REGISTRY, ToolError, WORKSPACE_AUTO_TOOLS
+from .tools import HAND_OFF, MAX_RESULT_CHARS, REGISTRY, REMEMBER, ToolError, WORKSPACE_AUTO_TOOLS
 
 MAX_STEPS = 8
 MAX_ACTIVE_RUNS = 4
@@ -23,7 +24,11 @@ HISTORY_MESSAGES = 25
 HISTORY_CHARS = 120_000
 RETRY_STATUS = (429, 502, 503, 504)
 RETRY_DELAYS = (1, 3)
-TIMEOUT = httpx.Timeout(300, connect=10)
+MAX_RETRY_AFTER = 30
+MAX_MEMORY_CHARS = 8000
+# How long to wait for the next piece of an answer. Large local models can take minutes to load.
+MODEL_TIMEOUT = min(3600, max(1, int(os.getenv("MALLARDBOT_MODEL_TIMEOUT") or 300)))
+TIMEOUT = httpx.Timeout(MODEL_TIMEOUT, connect=10)
 OPEN_CALLS = ("pending", "approved", "executing")
 HANDLES: dict[int, "Handle"] = {}
 
@@ -76,6 +81,7 @@ class Handle:
         self.run_id, self.chat_id, self.user_id = run_id, chat_id, user_id
         self.queue = asyncio.Queue()
         self.text = ""
+        self.quirks = set()
         self.stop_status = "cancelled"
         self.task = None
 
@@ -187,6 +193,7 @@ def _granted(db, agent_id):
         else: del result["send_message"]
     targets = handoff_targets(db, agent_id)
     if targets: result[HAND_OFF.name] = (HAND_OFF, list(targets))
+    result.update({name: (tool, ()) for name, tool in mcp.granted(db, agent_id).items()})
     return result
 
 def handoff_targets(db, agent_id):
@@ -210,6 +217,21 @@ def _hand_off(handle, args):
         db.add(Audit(actor_id=handle.user_id, action="agent.handoff", details=f"from={source} to={target} chat={chat.id}"))
         db.commit()
     return f"Handed off to {args.agent}"
+
+def _remember(handle, args):
+    note = "- " + " ".join(args.note.split())
+    with SessionLocal() as db:
+        exclusive(db, LOCK_BOOTSTRAP)  # The same lock as saving in the browser.
+        key = (handle.user_id, db.get(Chat, handle.chat_id).agent_id)
+        row = db.get(AgentMemory, key)
+        if row and note in row.content.splitlines(): return "That is already in memory"
+        content = f"{row.content}\n{note}" if row else note
+        if len(content) > MAX_MEMORY_CHARS: raise ToolError("Memory for this agent is full. Ask the user to shorten it under Agents, Memory.")
+        if row: row.content = content
+        else: db.add(AgentMemory(user_id=key[0], agent_id=key[1], content=content))
+        db.add(Audit(actor_id=handle.user_id, action="memory.added", details=f"agent={key[1]} chat={handle.chat_id}"))
+        db.commit()
+    return "Saved to memory. It applies from the next message."
 
 def call_ref(call_id):
     return f"call{call_id:05d}"  # Nine alphanumerics: the strictest format among common servers.
@@ -241,9 +263,10 @@ async def _loop(handle):
     await _run_approved(handle)
     while True:
         url, headers, body = _load(handle)
-        calls = await _stream_model(handle, url, headers, body)
+        calls = await stream_model(handle, url, headers, body)
         if not handle.text and not calls:
-            raise RunError("The model returned an empty response.", retry=True)
+            raise RunError("The model returned its reasoning but no answer. Retry, or raise its output or context limit on the model server."
+                if "reasoning_only" in handle.quirks else "The model returned an empty response.", retry=True)
         waiting = _save_step(handle, calls)
         handle.emit("step")
         if not calls:
@@ -255,34 +278,75 @@ async def _loop(handle):
                 db.commit()
             return "awaiting_approval"
 
-async def _stream_model(handle, url, headers, body):
-    for attempt in range(len(RETRY_DELAYS) + 1):
+CONTEXT_ERROR = re.compile(r"context.{0,20}(length|window|size)|maximum context|too many tokens|prompt is too long", re.I)
+
+def explain(status, detail, tools):
+    """Say what to do about a refused request. The server's own text only picks the advice; it is not shown."""
+    if CONTEXT_ERROR.search(detail): advice = "This conversation is too long for the model. Start a new one, or use a model with a larger context."
+    elif status in (401, 403): advice = "It refused the API key. An administrator can update it under Models."
+    elif status == 404: advice = "Check that the model is installed, and that the provider address is right (most end in /v1)."
+    elif status == 429: advice = "It is limiting requests, or the account is out of credit. Wait a little, then retry."
+    elif status >= 500: advice = "The server had a problem. Check its log, then retry."
+    else: advice = "Check the model and provider settings."
+    hint = " This model may not support tools." if tools and status in (400, 422) and not CONTEXT_ERROR.search(detail) else ""
+    return f"Model server returned HTTP {status}. {advice}{hint}"
+
+def _wait(response, attempt):
+    try: asked = int(response.headers.get("retry-after", ""))
+    except ValueError: asked = 0
+    return max(RETRY_DELAYS[attempt], min(asked, MAX_RETRY_AFTER))
+
+async def stream_model(handle, url, headers, body):
+    """Stream one model answer into handle.text and return its tool requests."""
+    handle.quirks.clear()
+    attempt = 0
+    while True:
         last = attempt == len(RETRY_DELAYS)
         try:
             async with httpx.AsyncClient(timeout=TIMEOUT, trust_env=False, follow_redirects=False) as client:
                 async with client.stream("POST", url, json=body, headers=headers) as response:
-                    if response.status_code in RETRY_STATUS and not last:
-                        pass
-                    elif response.status_code != 200:
-                        hint = " This model may not support tools." if "tools" in body and response.status_code in (400, 422) else ""
-                        raise RunError(f"Model server returned HTTP {response.status_code}. Check the model and provider settings.{hint}", retry=response.status_code in (408, 429) or response.status_code >= 500)
-                    else:
+                    if response.status_code == 200:
                         return await _parse(handle, response)
-        except httpx.TransportError:
+                    detail = ""
+                    async for chunk in response.aiter_text():
+                        detail += chunk
+                        if len(detail) > 4000: break
+                    if response.status_code in (400, 422) and "temperature" in body and "temperature" in detail.lower():
+                        # Some reasoning models only accept their default temperature.
+                        body = {k: v for k, v in body.items() if k != "temperature"}
+                        handle.quirks.add("no_temperature")
+                        continue
+                    if response.status_code not in RETRY_STATUS or last:
+                        raise RunError(explain(response.status_code, detail, "tools" in body), retry=response.status_code in (408, 429) or response.status_code >= 500)
+                    delay, reason = _wait(response, attempt), f"The model server is busy (HTTP {response.status_code})."
+        except httpx.ReadTimeout:
+            # Not repeated automatically: the server is likely still working on this request.
+            raise RunError(f"The model server sent nothing for {MODEL_TIMEOUT} seconds. It may be loading a large model or be overloaded. Retry in a minute.", retry=True)
+        except httpx.TransportError as exc:
             # Only retry when nothing has reached the user yet.
             if last or handle.text:
+                if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+                    raise RunError("Could not connect to the model server. Check that it is running and that its address is right, then retry.", retry=True)
                 raise RunError("Lost contact with the model server. Check that it is running, then retry.", retry=True)
+            delay, reason = RETRY_DELAYS[attempt], "Could not reach the model server."
         except (ValueError, KeyError, TypeError, AttributeError, IndexError):
             raise RunError("The model server sent a response that could not be read.")
-        await asyncio.sleep(RETRY_DELAYS[attempt])
+        handle.emit("notice", text=f"{reason} Trying again in {delay} second{'s' if delay > 1 else ''}…")
+        await asyncio.sleep(delay)
+        attempt += 1
 
 async def _parse(handle, response):
     calls = []
     def take(part):
         text = part.get("content")
+        if isinstance(text, list):  # Some servers send content as a list of parts.
+            text = "".join(p.get("text") or "" for p in text if isinstance(p, dict) and p.get("type") == "text")
+        if any(isinstance(part.get(k), str) and part[k] for k in ("reasoning", "reasoning_content", "thinking")) and not handle.text:
+            handle.quirks.add("reasoning_only")
         if isinstance(text, str) and text:
             text = text[:MAX_OUTPUT_CHARS - len(handle.text)]
             handle.text += text
+            handle.quirks.discard("reasoning_only")
             handle.emit("delta", text=text)
         for item in part.get("tool_calls") or []:
             function = item.get("function") or {}
@@ -299,6 +363,7 @@ async def _parse(handle, response):
                 raise RunError("The model requested too much in one step.")
     if "json" in response.headers.get("content-type", ""):
         # Server ignored stream=true.
+        handle.quirks.add("not_streamed")
         take(json.loads(await response.aread())["choices"][0]["message"])
         return calls
     async for line in response.aiter_lines():
@@ -309,7 +374,8 @@ async def _parse(handle, response):
         if event.get("error"):
             raise RunError("The model server reported an error while responding.", retry=True)
         if event.get("choices"):
-            take(event["choices"][0].get("delta") or {})
+            choice = event["choices"][0]
+            take(choice.get("delta") or choice.get("message") or {})
     return calls
 
 def _save_step(handle, calls):
@@ -332,13 +398,14 @@ def _save_step(handle, calls):
                 arguments = None
             if not tool:
                 call.status, call.result = "denied", "This tool is not granted to this agent."
-            elif arguments is None or not _valid(tool, arguments):
+            elif arguments is None or tool.validate(arguments) is None:
                 call.status, call.result = "error", "Invalid arguments for this tool."
-            elif choices and next(iter(_valid(tool, arguments).model_dump().values())) not in choices:
+            elif choices and next(iter(tool.validate(arguments).model_dump().values())) not in choices:
                 call.status, call.result = "error", f"Choose one of: {', '.join(choices)}"
             elif tool is HAND_OFF and len(calls) > 1:
                 call.status, call.result = "error", "Call hand_off by itself, after other tools have finished."
             else:
+                call.label, call.binding = (tool.label, tool.binding) if isinstance(tool, mcp.McpTool) else ("", "")
                 call.scope_approved = tool.needs_approval and tool.name in scoped_tools(chat)
                 call.status = "pending" if tool.needs_approval and not call.scope_approved else "approved"
                 waiting = waiting or call.status == "pending"
@@ -349,12 +416,6 @@ def _save_step(handle, calls):
     handle.text = ""
     return waiting
 
-def _valid(tool, arguments):
-    try:
-        return tool.args.model_validate(arguments)
-    except ValidationError:
-        return None
-
 async def _run_approved(handle):
     while True:
         with SessionLocal() as db:
@@ -364,7 +425,9 @@ async def _run_approved(handle):
             # Re-check: an administrator may have revoked the grant while approval was pending.
             chat = db.get(Chat, handle.chat_id)
             tool = _granted(db, chat.agent_id).get(call.tool, (None,))[0]
-            args = _valid(tool, json.loads(call.arguments)) if tool else None
+            args = tool.validate(json.loads(call.arguments)) if tool else None
+            if call.binding != getattr(tool, "binding", ""):  # The MCP tool changed after the user was asked.
+                args = None
             if call.scope_approved and call.tool not in scoped_tools(chat):
                 args = None
             call.status = "executing"
@@ -373,7 +436,7 @@ async def _run_approved(handle):
         status, result = "denied", "The tool grant or workspace approval is no longer active."
         if args is not None:
             try:
-                status, result = "done", _hand_off(handle, args) if tool is HAND_OFF else await tool.run(handle.user_id, args)
+                status, result = "done", _hand_off(handle, args) if tool is HAND_OFF else _remember(handle, args) if tool is REMEMBER else await tool.run(handle.user_id, args)
             except ToolError as exc:
                 status, result = "error", str(exc)
             except Exception as exc:

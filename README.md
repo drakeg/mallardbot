@@ -11,7 +11,7 @@ Your agents. Your models. Your control.
 
 **MallardBot** is an independently developed, self-hosted AI agent workspace for people and small teams who want to use their **own models**. Connect any OpenAI-compatible endpoint, including Ollama, LM Studio, vLLM, llama.cpp, or a private inference gateway. Configure private LAN HTTP endpoints (RFC1918) or authenticated HTTPS servers without changing application code.
 
-## What works (v0.4.0 candidate)
+## What works (v0.5.0 candidate)
 
 - Browser-first workspace with configurable branding and responsive design
 - First-run owner setup; no preset admin credentials or setup token
@@ -28,9 +28,12 @@ Your agents. Your models. Your control.
 - Notifications for failed runs and pending approvals, in the app and through Slack, Discord, email or a webhook
 - Private text-file workspace for each user, and a mobile conversation picker
 - Docker Compose local server, health check, SQLite or PostgreSQL storage, automatic database upgrades, and one-file backup and restore
+- MCP tool connections with per-agent grants and approval of every call
+- Agent readiness test for each model provider
+- Private memory per user and agent, which agents can add to only with approval
 - API, tool-security and browser tests in GitHub Actions and documentation
 
-This is a **chat-based agent workspace**, not an autonomous computer-use bot. Inbound connectors, MCP and desktop/mobile clients are planned, not shipped.
+This is a **chat-based agent workspace**, not an autonomous computer-use bot. Inbound chat bots and desktop/mobile clients are planned, not shipped.
 
 ## Quick start
 
@@ -73,6 +76,21 @@ Edit an agent to grant tools. An agent with no grants cannot use any, and the mo
 ## Handoffs
 
 Edit an agent and tick the agents it **can hand off to**. It can then pass a conversation on, with a task and context, without asking first. The receiving agent sees the conversation and uses its own model, instructions and tools, so the conversation goes to that agent's model server. It stays with that agent until it is handed on. Messages show which agent wrote them, and handoffs are in the audit log.
+
+## MCP servers
+
+Administrators add servers under **Settings → MCP servers**, then load their tools and tick the ones each agent may use under **Agents → Edit**. The chat owner approves every call and sees its exact arguments first. There is no "allow for this chat" for MCP tools, and a server's own "read-only" labels are ignored.
+
+- Streamable HTTP servers only, using protocol 2026-07-28 or the earlier versions that start with `initialize`. Command-line (stdio) servers, the old HTTP+SSE transport and OAuth sign-in are not supported.
+- One access token per server, encrypted and never shown again. Everyone who uses a granted agent acts through that token.
+- A grant covers the tool definition you reviewed. If the server changes it, or you change the address, the grant stops until you select the tool again. MallardBot notices definition changes when you press **Load tools**.
+- A call that times out is not repeated, because it may have taken effect.
+
+## Testing a model provider
+
+**Models → Test agent readiness** runs the requests an agent needs: list models, stream an answer, request a tool, and continue after its result. It sends up to four short requests, which a paid provider may charge for.
+
+Busy servers (HTTP 429, 502, 503, 504) are retried twice, and the chat says so. A model that sends nothing for 300 seconds is stopped. Change that with `MALLARDBOT_MODEL_TIMEOUT` (seconds, up to 3600).
 
 ## Connectors and notifications
 
@@ -126,7 +144,7 @@ See [research notes](docs/REVERSE_ENGINEERING.md), [roadmap](BACKLOG.md), and [s
 Developed by Mad Mallard Solutions. This project is independent of OpenBot and its maintainers.
 
 ### Agent memory
-Open Agents → Memory to save personal context for a specific agent. It is included in future model requests, is not shared with other users, and can be cleared by saving an empty field. Do not store secrets; configured model providers receive this context. Existing conversations and backups are not retroactively erased.
+Open **Agents → Memory**, or **Memory** in a chat, to see, edit or delete what is saved for you and that agent. It is included in future requests to the agent's model and is not shared with other users. Grant **Save to memory** to let an agent suggest a line; it is saved only if you approve it. Do not store secrets.
 
 ### Your flock
 Choose one of seven original duck companions when editing an agent. The avatar follows the agent into chat, and the companion moves during model responses. Reduced-motion system preferences disable animation.

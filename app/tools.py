@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from html.parser import HTMLParser
 from typing import Awaitable, Callable
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from .db import DATA_DIR
 
 MAX_FILE_BYTES = 1_000_000
@@ -198,7 +198,7 @@ async def fetch_url(url: str) -> str:
                     raise ToolError(f"Redirected to a different site: {url[:500]}. Request that URL separately if needed.")
                 async with httpx.AsyncClient(timeout=FETCH_TIMEOUT, trust_env=False, follow_redirects=False) as client:
                     request = client.build_request("GET", parsed.copy_with(host=ip),
-                        headers={"Host": parsed.netloc.decode("ascii"), "User-Agent": "MallardBot/0.4", "Accept": "text/*, application/json"},
+                        headers={"Host": parsed.netloc.decode("ascii"), "User-Agent": "MallardBot/0.5", "Accept": "text/*, application/json"},
                         extensions={"sni_hostname": parsed.raw_host.decode("ascii")})
                     response = await client.send(request, stream=True)
                     try:
@@ -329,6 +329,8 @@ class HandoffArgs(Args):
     agent: str = Field(max_length=100, description="Name of the agent to hand the conversation to")
     task: str = Field(min_length=1, max_length=8000, description="What that agent should do")
     context: str = Field(default="", max_length=8000, description="Findings and constraints it needs to know")
+class RememberArgs(Args):
+    note: str = Field(min_length=1, max_length=1000, description="One short fact or preference the user wants kept, in plain words")
 class SendArgs(Args):
     connector: str = Field(max_length=80, description="Which configured destination to use")
     subject: str = Field(min_length=1, max_length=200, description="Short subject line")
@@ -363,6 +365,12 @@ class Tool:
     needs_approval: bool
     run: Callable[[int, Args], Awaitable[str]] | None
 
+    def validate(self, arguments):
+        try:
+            return self.args.model_validate(arguments)
+        except ValidationError:
+            return None
+
     def schema(self, choices=()):
         """choices lists the allowed values of the first argument, for tools that pick a destination."""
         params = self.args.model_json_schema()
@@ -372,6 +380,9 @@ class Tool:
 
 # Not a checkbox: it exists for an agent once an administrator picks its handoff targets. The runner carries it out.
 HAND_OFF = Tool("hand_off", "Hand off to another agent", "Pass this conversation to a more suitable agent, which then answers the user. Call it alone, with no other tool.", HandoffArgs, False, None)
+
+# The runner carries this one out too, because memory belongs to one user and one agent.
+REMEMBER = Tool("remember", "Save to memory", "Add one lasting fact or preference to the user's memory for this agent. Use it when the user asks you to remember something. The user must approve. Never save secrets.", RememberArgs, True, None)
 
 # Explicit allowlist: new tools are never automatically covered.
 WORKSPACE_AUTO_TOOLS = frozenset({"git_clone", "write_file"})
@@ -385,4 +396,5 @@ REGISTRY = {t.name: t for t in (
     Tool("git_clone", "Clone GitHub repositories", "Actually clone a public GitHub repository into the user workspace. The app handles any required approval. Use this when asked to clone, not just describe a command.", CloneArgs, True, _clone),
     Tool("git_remove", "Remove cloned repositories", "Delete a local cloned repository and all local changes. Requires approval. Does not modify GitHub.", PathArgs, True, _remove_repo),
     Tool("send_message", "Send messages", "Send a message to a destination the administrator configured. The user must approve.", SendArgs, True, _send),
+    REMEMBER,
 )}

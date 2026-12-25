@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 from fake_model import serve
 from receivers import webhook
+from fake_mcp import serve_mcp
 PORT = 18098
 URL = f"http://127.0.0.1:{PORT}"
 REAL = os.getenv("MALLARDBOT_E2E_URL")
@@ -39,6 +40,13 @@ def scenario(page, base_url, model):
     page.locator('button[data-action="test-provider"]').click()
     expect(page.get_by_text("Discovered models")).to_be_visible(timeout=15000)
     ok("provider setup and model discovery")
+    page.locator('button[data-action="open-health"]').click(); page.locator("#health-model").fill(model)
+    page.locator('#health-form button[type="submit"]').click()
+    expect(page.locator("#health [data-step]")).to_have_count(4, timeout=300000); shot("readiness")
+    print("  ", page.locator("#health [data-step]").all_inner_texts())
+    if not REAL: expect(page.locator('#health [data-step="ok"]')).to_have_count(4)
+    page.locator('button[data-action="close-health"]').click()
+    ok("provider readiness test")
     nav("agents"); page.locator('button[data-action="create-agent"]').click()
     page.locator('#agent-form [name="name"]').fill("QA Assistant")
     page.locator('#agent-form [name="model"]').fill(model)
@@ -188,6 +196,41 @@ def scenario(page, base_url, model):
         expect(page.locator(".message.assistant .who")).to_have_text(["Front desk", "QA Assistant"])
         expect(page.locator(".chat-header strong")).to_have_text("QA Assistant"); shot("handoff")
         ok("agent handoff keeps attribution")
+        remote = serve_mcp(token="browser-token")
+        nav("settings"); page.locator('button[data-action="create-mcp"]').click()
+        page.locator("#m-name").fill("Help desk"); page.locator("#m-url").fill(remote.url); page.locator("#m-token").fill("browser-token")
+        shot("mcp-editor"); page.locator('#mcp-form button[type="submit"]').click()
+        expect(page.get_by_text("2 tools loaded.")).to_be_visible(); page.locator("details summary", has_text="Tools").click(); shot("mcp-panel")
+        def edit_agent():
+            nav("agents"); page.locator(".tile", has_text="QA Assistant").locator('button[data-action="edit-agent"]').click()
+        edit_agent(); box = page.locator('[data-tool-name="tickets.find"]'); expect(box).not_to_be_checked(); box.check(); shot("mcp-grant")
+        page.locator('#agent-form button[type="submit"]').click()
+        page.locator(".tile", has_text="QA Assistant").locator('button[data-action="start-agent"]').click()
+        name = "mcp1_" + "tickets_find_" + __import__("hashlib").sha256(b"tickets.find").hexdigest()[:8]
+        send(f'TOOL {name} {{"query":"late boats"}}')
+        card = page.locator(".tool-card.pending", has_text="Help desk › tickets.find")
+        expect(card).to_be_visible(); expect(card).to_contain_text("late boats"); expect(card.locator('[data-action="allow-workspace"]')).to_have_count(0)
+        assert not remote.called; shot("mcp-approval")
+        card.locator('button[data-action="approve-call"]').click()
+        expect(last).to_contain_text("Found 2 for late boats"); assert len(remote.called) == 1
+        remote.tools[0]["description"] = "Something else now"
+        nav("settings"); page.locator('button[data-action="load-mcp"]').click(); expect(page.get_by_text("1 changed or removed")).to_be_visible()
+        edit_agent(); expect(page.get_by_text("Changed since granted")).to_be_visible(); expect(box).not_to_be_checked(); shot("mcp-changed")
+        ok("MCP server, grant, per-call approval, and a changed tool losing its grant")
+        page.locator('button[data-action="cancel-edit"]').click()
+        page.locator(".tile", has_text="QA Assistant").locator('button[data-action="start-agent"]').click()
+        send('TOOL remember {"note":"Prefers metric units"}')
+        expect(page.locator(".tool-card.pending", has_text="Save to memory")).to_be_visible()
+        page.locator('button[data-action="approve-call"]').click(); expect(last).to_contain_text("Saved to memory")
+        page.locator('.chat-header button[data-action="edit-memory"]').click()
+        expect(page.locator("#memory-content")).to_have_value("- Prefers metric units"); shot("memory")
+        page.locator("#memory-content").fill("- Prefers imperial units"); page.locator('#memory-form button[type="submit"]').click()
+        expect(page.locator(".tile", has_text="QA Assistant")).to_contain_text("Memory saved")
+        page.locator(".tile", has_text="QA Assistant").locator('button[data-action="edit-memory"]').click()
+        expect(page.locator("#memory-content")).to_have_value("- Prefers imperial units")
+        page.once("dialog", lambda x: x.accept()); page.locator('button[data-action="delete-memory"]').click()
+        expect(page.get_by_text("Memory deleted")).to_be_visible(); expect(page.locator(".tile", has_text="QA Assistant")).not_to_contain_text("Memory saved")
+        ok("agent proposes memory; user approves, edits and deletes it")
     nav("settings"); page.locator('[name="site_name"]').fill("Independent Workspace")
     page.locator('#settings-form button[type="submit"]').click()
     expect(page.locator(".brand").first).to_contain_text("Independent Workspace")

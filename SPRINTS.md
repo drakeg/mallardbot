@@ -30,7 +30,8 @@ Acceptance: time-triggered actions are persisted, can be disabled and resume cor
 - [x] Structured multi-agent handoffs
 - [ ] Telegram/Discord via official APIs, gated by credentials and policies
 - [x] Outbound email, webhook, Slack and Discord connectors (tested with local servers, not the live services)
-- [ ] MCP and inbound integrations
+- [x] MCP tool connections (Streamable HTTP), tested against the official SDK server
+- [ ] Inbound integrations: webhook triggers and chat bots
 
 ## Sprint 3 — Commercial pilot
 Acceptance: SMB can install, create users, connect private models, and complete a representative workflow without developer help.
@@ -65,3 +66,12 @@ Acceptance: a tool-enabled agent can actually clone a public GitHub repository a
 - [x] Explicit action purpose, destination, exact arguments, write diff and execution status.
 - [x] Read/list tools proceed without conversational permission.
 - [x] Scope isolation, per-call external/destructive approval, browser and API coverage.
+
+### MCP, memory and provider health increment
+- [x] MCP servers with encrypted tokens, reviewed per-agent grants and approval of every call.
+- [x] Grants and approvals end when a tool definition or server address changes.
+- [x] Provider readiness test: list, streaming, tool request, tool result; named schema quirks.
+- [x] Retry notices, separate timeout and connection messages, no automatic repeat after a timeout.
+- [x] Agents propose memory with approval; explicit delete and edit-conflict protection.
+- [ ] Repeat the readiness test with a real model (none was reachable during this increment; the last live check was qwen3:4b with the Git tools).
+- [ ] MCP OAuth sign-in and per-user tokens.
