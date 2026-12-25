@@ -51,6 +51,11 @@ def scenario(page, base_url, model):
     expect(page.get_by_text("QA Assistant")).to_be_visible(timeout=12000)
     expect(page.locator('.flock-tile img[src="/static/ducks/developer.svg"]')).to_be_visible()
     ok("agent creation, persistent duck selection, tools off by default")
+    nav("home"); page.get_by_role("button",name="Change mascot").click()
+    expect(page.get_by_text("Choose your mascot")).to_be_visible()
+    page.locator('input[name="avatar"][value="scout"]').check()
+    page.locator('#agent-form button[type="submit"]').click()
+    expect(page.locator('.flock-tile img[src="/static/ducks/scout.svg"]')).to_be_visible()
     page.locator('button[data-action="start-agent"]').first.click()
     if REAL:
         send("Reply with BROWSER_MODEL_OK, no other text.")

@@ -74,7 +74,7 @@ function homeScreen(){
   '<div class="hero-companion">'+duck(null,"idle")+'</div></div>'+
   '<p class="eyebrow section">Your flock</p>'+
   (state.agents.length?'<div class="cols flock-grid">'+state.agents.filter(a=>a.enabled).map(a=>'<div class="tile flock-tile"><div class="tile-top">'+duck(a,"idle")+'<span class="pill">'+esc(a.model)+'</span></div><h3>'+esc(a.name)+'</h3><p>'+esc(a.description||"A focused, configurable AI assistant.")+'</p>'+
-    '<div class="actions">'+button("Start chatting ↗","start-agent","primary small",'data-id="'+a.id+'"')+'</div></div>').join("")+'</div>':emptyBlock("No agents yet","Connect a model server, then build your first assistant.",admin()?"models":"chat","Configure models"))+
+    '<div class="actions">'+button("Start chatting ↗","start-agent","primary small",'data-id="'+a.id+'"')+(admin()?button("Change mascot","edit-agent","small",'data-id="'+a.id+'"'):"")+'</div></div>').join("")+'</div>':emptyBlock("No agents yet","Connect a model server, then build your first assistant.",admin()?"models":"chat","Configure models"))+
   '<div class="section"><div class="space"><h2>Recent conversations</h2><span class="muted">'+state.chats.length+' total</span></div>'+
   (state.chats.length?'<div class="panel">'+state.chats.slice(0,6).map(c=>'<div class="listrow"><div><strong>'+esc(c.title)+'</strong><p>'+esc((state.agents.find(a=>a.id===c.agent_id)||{}).name||"Agent")+'</p></div>'+button("Open","open-chat","small",'data-id="'+c.id+'"')+'</div>').join("")+'</div>':'<p class="muted">Your conversations will appear here.</p>')+'</div></main>';
 }
@@ -87,7 +87,7 @@ function agentsScreen(){
  return '<main class="content"><div class="space"><div><p class="eyebrow">Agent studio</p><h1>Agents, with purpose.</h1><p class="lede">Each assistant gets its own identity, instructions, and model. Agents can be reconfigured without losing past conversations.</p></div>'+
  (admin()?button("＋ Create agent","create-agent","primary"):"")+'</div>'+
  (state.agents.length?'<div class="cols">'+state.agents.map(a=>'<div class="tile flock-tile"><div class="tile-top">'+duck(a)+'<span class="pill">'+(a.enabled?"Active":"Paused")+'</span></div><h3>'+esc(a.name)+'</h3><p>'+esc(a.description||"No description")+'</p><div class="metadata">'+esc(a.model)+'</div>'+
- '<div class="actions">'+(a.enabled?button("Chat","start-agent","primary small",'data-id="'+a.id+'"'):"")+button("Memory","edit-memory","small",'data-id="'+a.id+'"')+(admin()?button("Edit","edit-agent","small",'data-id="'+a.id+'"'):"")+'</div></div>').join("")+'</div>':emptyBlock("Build your first agent","Connect your model endpoint first, then assign a model and custom instructions.",admin()?"models":"home","Open model settings"))+'</main>';
+ '<div class="actions">'+(a.enabled?button("Chat","start-agent","primary small",'data-id="'+a.id+'"'):"")+button("Memory","edit-memory","small",'data-id="'+a.id+'"')+(admin()?button("Edit / mascot","edit-agent","small",'data-id="'+a.id+'"'):"")+'</div></div>').join("")+'</div>':emptyBlock("Build your first agent","Connect your model endpoint first, then assign a model and custom instructions.",admin()?"models":"home","Open model settings"))+'</main>';
 }
 function memoryEditor(){
  const a=state.agents.find(x=>x.id===memoryEdit.id);
@@ -99,7 +99,7 @@ function agentEditor(){
  const others=state.agents.filter(x=>x.id!==a.id);
  return '<main class="content form-width"><div class="space"><div><p class="eyebrow">Agent studio</p><h1>'+(a.id?"Edit agent":"Create an agent")+'</h1></div>'+button("Cancel","cancel-edit","small")+'</div>'+
  '<form id="agent-form" class="panel"><div class="field"><label>Name</label><input name="name" required minlength="2" maxlength="80" value="'+esc(a.name)+'" placeholder="Research assistant"></div>'+
- '<fieldset class="field tools"><legend>Choose your duck</legend><div class="duck-options">'+Object.entries(duckKinds).map(([key,label])=>'<label class="duck-choice"><input type="radio" name="avatar" value="'+key+'" '+((a.avatar||"mallard")===key?"checked":"")+'>'+duck({avatar:key})+'<span>'+label+'</span></label>').join("")+'</div></fieldset>'+
+ '<fieldset class="field tools"><legend>Choose your mascot</legend><div class="duck-options">'+Object.entries(duckKinds).map(([key,label])=>'<label class="duck-choice"><input type="radio" name="avatar" value="'+key+'" '+((a.avatar||"mallard")===key?"checked":"")+'>'+duck({avatar:key})+'<span>'+label+'</span></label>').join("")+'</div></fieldset>'+
  '<div class="field"><label>Description</label><input name="description" maxlength="1500" value="'+esc(a.description)+'" placeholder="Helps me compare sources and summarize findings"></div>'+
  '<div class="field"><label>Provider</label><select name="provider_id" id="agent-provider">'+providers.map(p=>'<option value="'+p.id+'" '+(p.id===a.provider_id?"selected":"")+'>'+esc(p.name)+'</option>').join("")+'</select></div>'+
  '<div class="field"><label>Model identifier</label><div class="inline"><input name="model" list="model-options" required value="'+esc(a.model)+'" placeholder="llama3.2"><button type="button" class="button" data-action="discover-agent">Discover</button></div><datalist id="model-options">'+discovered.map(m=>'<option value="'+esc(m)+'"></option>').join("")+'</datalist><p class="hint">Type a model name or discover installed models from this provider.</p></div>'+
@@ -347,7 +347,7 @@ document.addEventListener("click",async event=>{
    case "create-agent":editId=0;discovered=[];render();break;
    case "edit-memory":{const data=await api("/api/agents/"+id+"/memory");memoryEdit={id,content:data.content};render();break;}
    case "cancel-memory":memoryEdit=null;render();break;
-   case "edit-agent":editId=id;discovered=[];render();break;
+   case "edit-agent":screen="agents";editId=id;discovered=[];render();break;
    case "add-provider":editingProvider=0;render();break;
    case "edit-provider":editingProvider=id;render();break;
    case "cancel-edit":editingConnector=null;editingSchedule=null;editId=null;editingProvider=null;render();break;
