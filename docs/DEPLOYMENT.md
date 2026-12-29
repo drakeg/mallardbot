@@ -7,6 +7,7 @@
 | `MALLARDBOT_PUBLIC_URL` | none | The one address users open, such as `https://ai.example.com`. Other host names and origins are refused, an `https` address makes cookies Secure, and notifications link to it. |
 | `MALLARDBOT_TRUSTED_PROXIES` | none | Comma-separated IPs or CIDR networks of your reverse proxies. `X-Forwarded-For` and `X-Forwarded-Proto` from anyone else are ignored. |
 | `MALLARDBOT_SECURE_COOKIE` | `0` | `1` always marks cookies Secure. Not needed with an `https` public URL. |
+| `MALLARDBOT_MODEL_TIMEOUT` | `300` | Seconds a model may send nothing before the run is stopped, up to 3600. |
 | `DATABASE_URL` | SQLite in the data directory | For example `postgresql://user:password@host/name`. Percent-encode special characters in the password. |
 
 Put settings in a `.env` file beside `compose.yaml`.
@@ -46,6 +47,22 @@ POSTGRES_PASSWORD=<letters and digits> docker compose -f compose.yaml -f deploy/
 
 Run one app process even with PostgreSQL. To move from SQLite, create a backup, then restore it with the PostgreSQL files selected.
 
+## Forgotten password
+
+On the server, in the folder with `compose.yaml`:
+
+```bash
+docker compose exec mallardbot python -m app.recover            # the owner
+docker compose exec mallardbot python -m app.recover --list     # show the accounts
+docker compose exec mallardbot python -m app.recover USERNAME   # someone else
+```
+
+It asks for a new password twice and signs that account out everywhere. Agents, conversations and connected accounts are kept. The app can stay running. After ten failed sign-ins, wait five minutes or run `docker compose restart mallardbot`. Anyone who can run commands on the server can do this, so protect access to it.
+
+## Reaching it from the internet
+
+Telegram, Discord and schedules need only outgoing connections. Webhooks from internet services, and most MCP sign-in servers, need the HTTPS setup above: they must reach `/hooks/…`, or send browsers back to `/oauth/mcp/callback`, at your public address. Changing `MALLARDBOT_PUBLIC_URL` later means registering that return address again if you entered a client ID by hand. The app's own access log hides webhook addresses and sign-in codes; check that your proxy's log does too.
+
 ## Upgrades
 
 The app upgrades its database at startup, in one transaction, and adopts databases made by v0.1 and v0.2. If an upgrade fails, the database is left as it was and the app does not start. There is no downgrade, so create a backup first. To back up a v0.1 or v0.2 installation, stop it, build the new image and run the backup before starting the new version:
@@ -72,7 +89,7 @@ docker compose run --rm -T mallardbot python -m app.backup restore - < mallardbo
 docker compose up -d
 ```
 
-Every file is checked before anything is written. Backups move between SQLite and PostgreSQL. Active schedules resume in the restored copy, so pause them if the original is still running.
+Every file is checked before anything is written. Backups move between SQLite and PostgreSQL. Active schedules and chat bots resume in the restored copy, so pause them if the original is still running. Two copies cannot share one Telegram bot. The backup also holds MCP sign-ins and GitHub tokens.
 
 ### PostgreSQL 17 to 19 migration
 

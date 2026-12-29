@@ -11,7 +11,7 @@ Your agents. Your models. Your control.
 
 **MallardBot** is an independently developed, self-hosted AI agent workspace for people and small teams who want to use their **own models**. Connect any OpenAI-compatible endpoint, including Ollama, LM Studio, vLLM, llama.cpp, or a private inference gateway. Configure private LAN HTTP endpoints (RFC1918) or authenticated HTTPS servers without changing application code.
 
-## What works (v0.5.0 candidate)
+## What works (v0.6.0 candidate)
 
 - Browser-first workspace with configurable branding and responsive design
 - First-run owner setup; no preset admin credentials or setup token
@@ -21,19 +21,21 @@ Your agents. Your models. Your control.
 - Configurable multi-agent profiles with independently selected providers and models
 - Persistent private conversations with per-chat ownership checks and model request routing
 - Streaming responses with stop, retry and regenerate; a response keeps running if you close the tab
-- Agent tools, off by default: current time, list/read/write workspace files, clone public GitHub repositories, fetch public web pages
+- Agent tools, off by default: current time, list/read/write workspace files, clone GitHub repositories (private ones with your own token) and work with their branches, fetch public web pages
 - Detailed action previews, per-call or conversation-scoped workspace approvals, recorded in the audit log
 - Schedules: run an agent at set times or intervals, with retries, catch-up after downtime and a run history
 - Handoffs: an agent can pass a conversation to other agents an administrator chose
 - Notifications for failed runs and pending approvals, in the app and through Slack, Discord, email or a webhook
 - Private text-file workspace for each user, and a mobile conversation picker
 - Docker Compose local server, health check, SQLite or PostgreSQL storage, automatic database upgrades, and one-file backup and restore
-- MCP tool connections with per-agent grants and approval of every call
+- MCP tool connections with per-agent grants and approval of every call, using one shared token or each person's own OAuth sign-in
+- Webhook triggers that start an agent, and Telegram and Discord bots that work without a public address
+- Password recovery from the server
 - Agent readiness test for each model provider
 - Private memory per user and agent, which agents can add to only with approval
 - API, tool-security and browser tests in GitHub Actions and documentation
 
-This is a **chat-based agent workspace**, not an autonomous computer-use bot. Inbound chat bots and desktop/mobile clients are planned, not shipped.
+This is a **chat-based agent workspace**, not an autonomous computer-use bot. Desktop and mobile clients are planned, not shipped.
 
 ## Quick start
 
@@ -62,13 +64,15 @@ Edit an agent to grant tools. An agent with no grants cannot use any, and the mo
 
 | Tool | Runs |
 |---|---|
-| Current time, list files, read files | Automatically, once granted |
+| Current time, list files, read files, repository status, changes and branch list | Automatically, once granted |
 | Write files, clone repositories | Approve once or allow granted workspace actions for this conversation |
-| Remove repositories, fetch web pages, send messages | Only after the chat's user approves that exact call |
+| Switch branches, remove repositories, fetch web pages, send messages, save to memory | Only after the chat's user approves that exact call |
 
 - Files live in `/data/workspaces/<user id>`: Ordinary file tools support UTF-8 text up to 1 MB per file. Workspace capacity is 100 MB and 5,000 files per user, including Git metadata. They are not encrypted at rest.
 - **Allow for this chat** approves pending and future granted clone/write actions in that conversation until revoked. It can replace local files; review the exact path, content, and bounded diff before granting. Read/list tools already run without additional approval. Deletes, general web fetches and outbound messages always ask first. Approval scope is not shared across conversations or agent handoffs and is cleared when the agent is edited. Revoke from the chat banner when idle (or stop an active response first).
-- To clone a repository, open Agents → Edit / mascot → Tools, enable **Clone GitHub repositories**, **List workspace files** and **Read workspace files**, and save. Ask the agent to clone a public GitHub HTTPS URL, approve the tool call, then inspect the files. Clones are shallow default-branch checkouts under `repositories/owner/repo` in your persistent workspace. Existing folders are never overwritten. Private repos, arbitrary hosts, submodules, full history, and running repository code are not supported yet. Git metadata is hidden from file tools but included in backups. Enable Remove cloned repositories only if desired; it requires approval and permanently deletes the local clone.
+- To clone a repository, open Agents → Edit / mascot → Tools, enable **Clone GitHub repositories**, **List workspace files** and **Read workspace files**, and save. Ask the agent to clone a GitHub HTTPS URL, approve the tool call, then inspect the files. Clones are shallow default-branch checkouts under `repositories/owner/repo` in your persistent workspace. Existing folders are never overwritten. Arbitrary hosts, submodules, full history, commits, pushes, and running repository code are not supported. Git metadata is hidden from file tools but included in backups. Enable Remove cloned repositories only if desired; it requires approval and permanently deletes the local clone.
+- **Private repositories:** under **Settings → Your connected accounts**, paste a fine-grained GitHub token with read-only Contents access to the repositories you want. It is encrypted, used only in your own conversations, and tried only after access without it fails. Anything read from a repository goes to the agent's model.
+- **Branch tools:** status, changes and branch list run without asking. Switching branches asks first, downloads the branch if needed, and stops if local changes would be lost. Nothing is ever pushed to GitHub.
 - URL fetching reaches public addresses on ports 80 and 443 only. Private, loopback and cloud-metadata addresses are blocked, and a redirect to another site needs a new approval. It connects directly and does not use an outbound proxy.
 - Granting both file reading and web fetching lets a model put file contents in a URL. Check the full address before approving.
 - A turn stops after 8 model steps. After a server restart, unfinished responses are marked interrupted and pending approvals remain.
@@ -81,8 +85,9 @@ Edit an agent and tick the agents it **can hand off to**. It can then pass a con
 
 Administrators add servers under **Settings → MCP servers**, then load their tools and tick the ones each agent may use under **Agents → Edit**. The chat owner approves every call and sees its exact arguments first. There is no "allow for this chat" for MCP tools, and a server's own "read-only" labels are ignored.
 
-- Streamable HTTP servers only, using protocol 2026-07-28 or the earlier versions that start with `initialize`. Command-line (stdio) servers, the old HTTP+SSE transport and OAuth sign-in are not supported.
-- One access token per server, encrypted and never shown again. Everyone who uses a granted agent acts through that token.
+- Streamable HTTP servers only, using protocol 2026-07-28 or the earlier versions that start with `initialize`. Command-line (stdio) servers and the old HTTP+SSE transport are not supported.
+- **One shared token:** encrypted and never shown again. Everyone who uses a granted agent acts through it.
+- **Each person signs in (OAuth):** people connect their own account under **Settings → Your connected accounts**, and calls have that person's access only. The server must publish its sign-in details and support PKCE. MallardBot registers itself when the server allows it; otherwise an administrator enters a client ID. Many sign-in servers accept only an `https` or `localhost` address to return to, so a plain `http://192.168…` address may be refused.
 - A grant covers the tool definition you reviewed. If the server changes it, or you change the address, the grant stops until you select the tool again. MallardBot notices definition changes when you press **Load tools**.
 - A call that times out is not repeated, because it may have taken effect.
 
@@ -100,6 +105,30 @@ Administrators add connectors under **Settings**: Slack or Discord webhook URLs,
 - **Agent messages:** grant **Send messages** to an agent. It can only choose a connector by name, never an address, and you approve each message.
 - **Webhook format:** JSON with `subject`, `text` and `link`. With a signing secret, `X-MallardBot-Signature` is `sha256=` plus the HMAC-SHA256 of the body.
 - Plain HTTP webhooks work only on your local network. Links in notifications need `MALLARDBOT_PUBLIC_URL`.
+
+## Chat bots
+
+An administrator adds a bot under **Settings → Chat bots** and picks its agent. For Telegram, get a token from [@BotFather](https://t.me/BotFather). For Discord, create an application in the [Developer Portal](https://discord.com/developers/applications), copy its bot token, and use **Add it to a server** once it connects. MallardBot connects outward, so this works on a home network with no open port.
+
+- Each person links their own chat account under **Settings → Your connected accounts**. Anyone else gets one message saying the bot is private.
+- Direct messages only. Group and server messages are ignored.
+- `/new` starts a new conversation and `/stop` stops the answer (`!new` and `!stop` on Discord). The conversation also appears in MallardBot.
+- Approvals are given in MallardBot, not in the chat. The bot says when one is needed, then sends the answer after you decide.
+- Messages pass through Telegram or Discord, which can read them.
+
+## Webhook triggers
+
+Open **Schedules → New trigger**, pick an agent and write what it should do. Send a `POST` to the address it gives you:
+
+```bash
+curl -X POST -H 'Content-Type: application/json' -d '{"title":"Leak at the dock"}' http://localhost:8098/hooks/<your address>
+```
+
+- The answer is `202` as soon as the call is stored; the run follows. What you send, up to 64 KB, is added to the prompt and marked as untrusted. The agent sees the first 16,000 characters.
+- Anyone with the address can start the agent. For GitHub and other services that sign their calls, also set a signing secret (HMAC-SHA256 in `X-Hub-Signature-256` or `X-MallardBot-Signature`).
+- Repeats with the same `Idempotency-Key`, `X-GitHub-Delivery` or `webhook-id` are ignored. The limit is 30 calls a minute.
+- Tools that ask first wait for your approval, and failures appear under **Notifications**. Model outages are retried twice. The newest 50 runs are kept.
+- Services on the internet, such as GitHub, can only reach MallardBot at a [public HTTPS address](docs/DEPLOYMENT.md).
 
 ## Schedules
 
@@ -133,7 +162,7 @@ MALLARDBOT_E2E_URL=http://127.0.0.1:11434/v1 MALLARDBOT_E2E_MODEL=qwen3:4b pytho
 scripts/docker_smoke.sh  # HTTPS + PostgreSQL deployment, then restore; needs test ports 18080, 18443 and 18099
 ```
 
-Change your password under Settings; previous sessions are revoked. Users are created or disabled in Team by an owner or delegated administrator.
+Change your password under Settings; previous sessions are revoked. If the owner is locked out, run `docker compose exec mallardbot python -m app.recover` on the server ([details](docs/DEPLOYMENT.md#forgotten-password)). Users are created or disabled in Team by an owner or delegated administrator.
 
 ## Architecture and licensing
 

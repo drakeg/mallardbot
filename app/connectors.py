@@ -63,7 +63,7 @@ def web_body(kind, subject, text, link):
 async def send_web(kind, secret, subject, text, link):
     body = json.dumps(web_body(kind, subject, text, link)).encode()
     parsed, host, ip = await target(secret["url"])
-    headers = {"Host": parsed.netloc.decode("ascii"), "Content-Type": "application/json", "User-Agent": "MallardBot/0.5"}
+    headers = {"Host": parsed.netloc.decode("ascii"), "Content-Type": "application/json", "User-Agent": "MallardBot/0.6"}
     if secret.get("signing_secret"):
         headers["X-MallardBot-Signature"] = "sha256=" + hmac.new(secret["signing_secret"].encode(), body, hashlib.sha256).hexdigest()
     try:

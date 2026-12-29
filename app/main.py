@@ -3,7 +3,9 @@ import ipaddress
 import asyncio
 import difflib
 import json
+import logging
 import os
+import re
 import secrets
 import time
 from collections import defaultdict, deque
@@ -18,24 +20,33 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select, func, delete, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from .db import SessionLocal, LOCK_BOOTSTRAP, exclusive, migrate, User, LoginSession, Provider, Agent, AgentMemory, Chat, Message, Setting, Audit, AgentTool, Run, ToolCall, Schedule, ScheduleJob, AgentHandoff, AgentMcpTool, Connector, McpServer, Notification, NotifyPref, now
-from . import connectors, mcp, providers, runner, scheduler, tools
+from .db import SessionLocal, LOCK_BOOTSTRAP, exclusive, migrate, User, LoginSession, Provider, Agent, AgentMemory, Chat, Message, Setting, Audit, AgentTool, Run, ToolCall, Schedule, ScheduleJob, AgentHandoff, AgentMcpTool, Connector, McpServer, McpAccount, GitAccount, Trigger, Bot, BotLink, InboundEvent, Notification, NotifyPref, now
+from . import bots, connectors, github, inbound, mcp, oauth, providers, runner, scheduler, tools
 from .proxy import EdgeConfig, EdgeMiddleware
 from .security import decrypt, encrypt, hash_password, valid_password, new_session, token_hash
 
-MAX_SCHEDULES = 20
+MAX_SCHEDULES = MAX_TRIGGERS = 20
 EDGE = EdgeConfig.from_env()  # Invalid proxy settings stop startup.
+
+class HideSecrets(logging.Filter):
+    """Webhook addresses and sign-in codes are credentials, so the access log leaves them out."""
+    def filter(self, record):
+        if isinstance(record.args, tuple):
+            record.args = tuple(re.sub(r"(/hooks/|/oauth/mcp/callback\?).*", r"\1[hidden]", a) if isinstance(a, str) else a for a in record.args)
+        return True
+logging.getLogger("uvicorn.access").addFilter(HideSecrets())
 
 @asynccontextmanager
 async def lifespan(_):
     migrate()
     runner.recover()
-    background = [asyncio.create_task(scheduler.loop()), asyncio.create_task(scheduler.deliver_loop())]
+    background = [asyncio.create_task(scheduler.loop()), asyncio.create_task(scheduler.deliver_loop()),
+        asyncio.create_task(inbound.loop()), asyncio.create_task(inbound.reply_loop()), asyncio.create_task(bots.loop())]
     yield
     for task in background: task.cancel()
     await runner.shutdown()
 
-app = FastAPI(title="MallardBot", version="0.5.0", lifespan=lifespan, docs_url=None, redoc_url=None)
+app = FastAPI(title="MallardBot", version="0.6.0", lifespan=lifespan, docs_url=None, redoc_url=None)
 app.add_middleware(EdgeMiddleware, config=EDGE)
 STATIC = os.path.join(os.path.dirname(__file__), "..", "static")
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -64,7 +75,36 @@ class McpPayload(BaseModel):
     url: str = Field(default="", max_length=2000)
     token: str = Field(default="", max_length=5000, pattern=r"^([\x21-\x7e]([\x20-\x7e]*[\x21-\x7e])?)?$")
     header: str = Field(default="Authorization", max_length=64)
+    auth: str = Field(default="token", pattern=r"^(token|oauth)$")  # oauth: each person signs in with their own account
+    client_id: str = Field(default="", max_length=2000, pattern=r"^[\x20-\x7e]*$")  # Only when the sign-in server has no automatic registration
+    client_secret: str = Field(default="", max_length=5000, pattern=r"^[\x20-\x7e]*$")
     clear_token: bool = False
+    enabled: bool = True
+
+class SignInAnswer(BaseModel):
+    state: str = Field(max_length=200)
+    code: str = Field(default="", max_length=10000)
+    iss: str = Field(default="", max_length=2000)
+    error: str = Field(default="", max_length=200)
+
+class GitHubPayload(BaseModel):
+    token: str = Field(min_length=1, max_length=300)
+
+class TriggerPayload(BaseModel):
+    """Leave signing_secret empty when updating to keep the saved one."""
+    name: str = Field(min_length=2, max_length=80)
+    agent_id: int
+    prompt: str = Field(min_length=1, max_length=20000)
+    signing_secret: str = Field(default="", max_length=500)
+    clear_signing: bool = False
+    enabled: bool = True
+
+class BotPayload(BaseModel):
+    """Leave token empty when updating to keep the saved one."""
+    name: str = Field(min_length=2, max_length=80)
+    kind: str = Field(pattern=r"^(telegram|discord)$")
+    agent_id: int
+    token: str = Field(default="", max_length=300)
     enabled: bool = True
 
 class CheckPayload(BaseModel):
@@ -247,8 +287,8 @@ def validate_endpoint(url):
     return url.rstrip("/")
 
 def chat_list(db, user):
-    # Scheduled conversations are listed with their schedule instead.
-    scheduled = select(ScheduleJob.chat_id).where(ScheduleJob.chat_id.is_not(None))
+    # Scheduled and webhook conversations are listed with their schedule or trigger instead.
+    scheduled = select(ScheduleJob.chat_id).where(ScheduleJob.chat_id.is_not(None)).union(select(InboundEvent.chat_id).where(InboundEvent.chat_id.is_not(None), InboundEvent.trigger_id.is_not(None)))
     return [{"id": c.id, "title": c.title, "agent_id": c.agent_id} for c in db.scalars(select(Chat).where(Chat.user_id == user.id, Chat.id.not_in(scheduled)).order_by(Chat.id.desc()))]
 
 def public_settings(db):
@@ -496,6 +536,8 @@ def delete_agent(agent_id: int, auth=Depends(auth_admin), db: Session = Depends(
         fail(409, "Agent has conversations. Disable it instead to preserve history.")
     if db.scalar(select(func.count(Schedule.id)).where(Schedule.agent_id == a.id)):
         fail(409, "Agent is used by a schedule. Disable it instead.")
+    if db.scalar(select(func.count(Trigger.id)).where(Trigger.agent_id == a.id)) or db.scalar(select(func.count(Bot.id)).where(Bot.agent_id == a.id)):
+        fail(409, "Agent is used by a webhook trigger or a chat bot. Disable it instead.")
     db.execute(delete(AgentTool).where(AgentTool.agent_id == a.id))
     db.execute(delete(AgentHandoff).where((AgentHandoff.agent_id == a.id) | (AgentHandoff.target_id == a.id)))
     db.delete(a); audit(db, auth[0].id, "agent.deleted", str(agent_id)); db.commit()
@@ -521,7 +563,7 @@ def own_chat(db, chat_id, user_id):
 def last_run(db, chat_id):
     return db.scalar(select(Run).where(Run.chat_id == chat_id).order_by(Run.id.desc()).limit(1))
 
-def call_json(t, user_id):
+def call_json(t, user_id, git_login=""):
     arguments = json.loads(t.arguments)
     note, preview = "", ""
     if t.tool == "write_file":
@@ -543,12 +585,13 @@ def call_json(t, user_id):
             except (tools.ToolError, KeyError, OSError, UnicodeError, TypeError):
                 preview = "Cannot preview this path or file. Review the proposed arguments."
     if t.tool == "git_clone":
-        note = "Downloads a public repository into your private workspace. No code is run."
+        note = "Downloads a repository into your private workspace. No code is run." + (f" If it is private, your GitHub account {git_login} is used." if git_login else "")
         try:
             canonical, destination = tools.repo_location(arguments["url"])
             note += f" Source: {canonical}. Destination: {destination}. Shallow default-branch clone, no submodules; existing folders are never overwritten."
         except (tools.ToolError, KeyError, TypeError):
             note += " Invalid or unsupported repository URL."
+    if t.tool == "git_switch": note = "Changes which branch is checked out in this local clone, downloading it from GitHub if needed. Git stops if local changes would be lost. GitHub itself is not changed."
     if t.tool == "git_remove": note = "Permanently deletes this local clone and any local changes. The remote repository is unchanged."
     if t.tool == "fetch_url": note = "Makes an external web request to the exact URL shown. Review the URL for sensitive information."
     if t.tool == "send_message": note = "Sends the exact subject and message below to the configured external destination. This cannot be undone."
@@ -564,9 +607,9 @@ def call_json(t, user_id):
 def read_chat(chat_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
     c = own_chat(db, chat_id, auth[0].id)
     messages = db.scalars(select(Message).where(Message.chat_id == c.id).order_by(Message.id)).all()
-    calls = defaultdict(list)
+    calls, git = defaultdict(list), db.get(GitAccount, auth[0].id)
     for t in db.scalars(select(ToolCall).where(ToolCall.chat_id == c.id).order_by(ToolCall.id)):
-        calls[t.message_id].append(call_json(t, auth[0].id))
+        calls[t.message_id].append(call_json(t, auth[0].id, git.login if git else ""))
     run = last_run(db, c.id)
     return {"id": c.id, "title": c.title, "agent_id": c.agent_id,
             "workspace_auto_tools": sorted(runner.scoped_tools(c)),
@@ -846,7 +889,7 @@ async def test_connector(connector_id: int, auth=Depends(auth_admin), db: Sessio
     return {"ok": True}
 
 def mcp_json(s):
-    return {"id": s.id, "name": s.name, "enabled": s.enabled, **json.loads(s.config), "protocol": s.protocol, "error": s.error, "checked_at": utc(s.checked_at),
+    return {"id": s.id, "name": s.name, "enabled": s.enabled, "auth": "token", "client_id": "", **json.loads(s.config), "protocol": s.protocol, "error": s.error, "checked_at": utc(s.checked_at),
             "skipped": json.loads(s.skipped), "tools": [{"name": t["name"], "description": t["description"], "schema": t["schema"], "fingerprint": mcp.fingerprint(s, t)} for t in mcp.catalog(s).values()]}
 
 def apply_mcp(s, p):
@@ -858,12 +901,20 @@ def apply_mcp(s, p):
     except tools.ToolError as exc:
         fail(422, str(exc))
     if parsed.fragment: fail(422, "Remove the # part of the URL")
-    moved = url != saved.get("url")
+    old = json.loads(s.config or "{}")
+    # Switching between a shared token and personal sign-in changes whose access a tool has, so grants need another look.
+    moved = url != saved.get("url") or p.auth != old.get("auth", "token")
     # A saved token is never sent to an address it was not entered for.
-    token = p.token or ("" if moved or p.clear_token else saved.get("token", ""))
+    token = "" if p.auth == "oauth" else p.token or ("" if moved or p.clear_token else saved.get("token", ""))
+    client = {}
+    if p.auth == "oauth":
+        known = {} if moved else saved.get("oauth", {})
+        client = {"client_id": p.client_id.strip(), "client_secret": p.client_secret or (known.get("client_secret", "") if known.get("client_id") == p.client_id.strip() else "")}
+        if client["client_id"] == known.get("client_id", ""): client["clients"] = known.get("clients", {})
     if moved: s.identity, s.tools, s.skipped, s.protocol, s.error, s.checked_at = secrets.token_hex(16), "[]", "[]", "", "", None
-    s.name, s.enabled, s.config = p.name, p.enabled, json.dumps({"host": host, "header": p.header, "has_token": bool(token)})
-    s.encrypted_secret = encrypt(json.dumps({"url": url, "token": token}))
+    s.name, s.enabled, s.config = p.name, p.enabled, json.dumps({"host": host, "header": p.header, "has_token": bool(token), "auth": p.auth,
+        "client_id": client.get("client_id", ""), "has_client_secret": bool(client.get("client_secret"))})
+    s.encrypted_secret = encrypt(json.dumps({"url": url, "token": token, "oauth": client}))
 
 def save_mcp(db, s, actor, action):
     try:
@@ -892,7 +943,9 @@ def create_mcp_server(payload: McpPayload, auth=Depends(auth_admin), db: Session
 @app.put("/api/mcp-servers/{server_id}")
 def update_mcp_server(server_id: int, payload: McpPayload, auth=Depends(auth_admin), db: Session = Depends(db_session)):
     s = find_mcp(db, server_id)
+    before, client = s.identity, json.loads(s.config).get("client_id", "")
     with db.no_autoflush: apply_mcp(s, payload)
+    if s.identity != before or json.loads(s.config)["client_id"] != client: db.execute(delete(McpAccount).where(McpAccount.server_id == s.id))
     return save_mcp(db, s, auth[0].id, "mcp.updated")
 
 @app.delete("/api/mcp-servers/{server_id}")
@@ -909,7 +962,7 @@ async def refresh_mcp_server(server_id: int, auth=Depends(auth_admin), db: Sessi
     db.expunge(s); db.rollback()  # No transaction stays open while the server is contacted.
     found, error = None, ""
     try:
-        found = await mcp.list_tools(s)
+        found = await mcp.list_tools(s, actor)
     except tools.ToolError as exc:
         error = str(exc)
     s = find_mcp(db, server_id)
@@ -920,6 +973,251 @@ async def refresh_mcp_server(server_id: int, auth=Depends(auth_admin), db: Sessi
     if error: fail(502, error)
     after = {n: mcp.fingerprint(s, t) for n, t in mcp.catalog(s).items()}
     return {**mcp_json(s), "changed": sorted(n for n in before if n in after and before[n] != after[n]), "removed": sorted(set(before) - set(after))}
+
+# --- Personal accounts ------------------------------------------------------
+
+def public_base(request):
+    """The address this browser uses, which sign-in servers send it back to."""
+    if EDGE.public:
+        scheme, host, port = EDGE.public
+        host = f"[{host}]" if ":" in host else host
+        return f"{scheme}://{host}" + ("" if port == {"http": 80, "https": 443}[scheme] else f":{port}")
+    return f"{request.url.scheme}://{request.url.netloc}"
+
+@app.get(oauth.CLIENT_DOCUMENT)
+def oauth_client(request: Request):
+    """Describes this installation to sign-in servers that look clients up by address."""
+    return oauth.client_document(public_base(request))
+
+@app.get(oauth.CALLBACK)
+def oauth_callback():
+    # Session cookies are not sent on the way back from another site. The page loads first, then
+    # finishes the sign-in with an ordinary verified request.
+    return FileResponse(os.path.join(STATIC, "index.html"), headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
+def oauth_servers(db):
+    return [s for s in db.scalars(select(McpServer).where(McpServer.enabled == True).order_by(McpServer.id)) if oauth.uses_oauth(s)]
+
+@app.get("/api/accounts")
+def get_accounts(auth=Depends(current_auth), db: Session = Depends(db_session)):
+    user_id, servers = auth[0].id, []
+    for s in oauth_servers(db):
+        account = db.get(McpAccount, (user_id, s.id))
+        servers.append({"id": s.id, "name": s.name, "host": json.loads(s.config)["host"], "connected": oauth.connected(db, s, user_id), "error": account.error if account else ""})
+    git = db.get(GitAccount, user_id)
+    links = {link.bot_id: link for link in db.scalars(select(BotLink).where(BotLink.user_id == user_id))}
+    return {"mcp": servers, "github": {"login": git.login} if git else None,
+            "bots": [{"id": b.id, "name": b.name, "kind": b.kind, "username": b.username, "status": b.status, "linked": links[b.id].label or "Connected" if b.id in links else None}
+                     for b in db.scalars(select(Bot).where(Bot.enabled == True).order_by(Bot.id))]}
+
+def find_oauth(db, server_id):
+    s = db.get(McpServer, server_id)
+    if not s or not s.enabled or not oauth.uses_oauth(s): fail(404, "This MCP server does not use personal sign-in")
+    return s
+
+@app.post("/api/accounts/mcp/{server_id}/sign-in")
+async def mcp_sign_in(server_id: int, request: Request, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    s, user_id, session_id = find_oauth(db, server_id), auth[0].id, auth[1].id
+    identity, base = s.identity, public_base(request)
+    db.expunge(s); db.rollback()
+    try:
+        address, client = await oauth.start(s, user_id, session_id, base)
+    except tools.ToolError as exc:
+        fail(502, str(exc))
+    if client:  # Keep the registration, unless an administrator changed the server meanwhile.
+        exclusive(db, LOCK_BOOTSTRAP)
+        s = db.get(McpServer, server_id)
+        if s and s.identity == identity:
+            secret = json.loads(decrypt(s.encrypted_secret))
+            secret.setdefault("oauth", {}).setdefault("clients", {})[base + oauth.CALLBACK] = client
+            s.encrypted_secret = encrypt(json.dumps(secret))
+        db.commit()
+    return {"url": address}
+
+@app.post("/api/accounts/mcp/finish")
+async def mcp_finish(payload: SignInAnswer, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    user_id, session_id = auth[0].id, auth[1].id
+    db.rollback()
+    try:
+        server_id = await oauth.finish(payload.state, payload.code, payload.iss, payload.error, user_id, session_id)
+    except tools.ToolError as exc:
+        fail(400, str(exc))
+    audit(db, user_id, "mcp.signed_in", f"mcp={server_id}"); db.commit()
+    return {"id": server_id, "name": db.get(McpServer, server_id).name}
+
+@app.delete("/api/accounts/mcp/{server_id}")
+async def mcp_sign_out(server_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    account = db.get(McpAccount, (auth[0].id, server_id))
+    if not account: fail(404, "You are not signed in to that server")
+    secret = account.encrypted_secret
+    db.delete(account); audit(db, auth[0].id, "mcp.signed_out", f"mcp={server_id}"); db.commit()
+    await oauth.revoke(secret)
+    return {"ok": True}
+
+@app.put("/api/accounts/github")
+async def connect_github(payload: GitHubPayload, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    user_id, token = auth[0].id, payload.token.strip()
+    db.rollback()
+    try:
+        login = await github.check(token)
+    except tools.ToolError as exc:
+        fail(422, str(exc))
+    account = db.get(GitAccount, user_id) or GitAccount(user_id=user_id)
+    account.login, account.encrypted_secret, account.updated_at = login, encrypt(token), now()
+    db.add(account); audit(db, user_id, "github.connected", f"login={login}"); db.commit()
+    return {"login": login}
+
+@app.delete("/api/accounts/github")
+def disconnect_github(auth=Depends(current_auth), db: Session = Depends(db_session)):
+    account = db.get(GitAccount, auth[0].id)
+    if not account: fail(404, "GitHub is not connected")
+    db.delete(account); audit(db, auth[0].id, "github.disconnected"); db.commit()
+    return {"ok": True}
+
+@app.post("/api/accounts/bots/{bot_id}/link")
+def link_bot(bot_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    b = db.get(Bot, bot_id)
+    if not b or not b.enabled: fail(404, "Bot not found")
+    code = bots.new_code(b.id, auth[0].id)
+    telegram = b.kind == "telegram" and re.fullmatch(r"[A-Za-z0-9_]+", b.username)
+    return {"message": f"{'/' if b.kind == 'telegram' else '!'}link {code}", "url": f"https://t.me/{b.username}?start={code}" if telegram else None}
+
+@app.delete("/api/accounts/bots/{bot_id}")
+async def unlink_bot(bot_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    link = db.scalar(select(BotLink).where(BotLink.bot_id == bot_id, BotLink.user_id == auth[0].id))
+    if not link: fail(404, "That chat is not connected")
+    active = db.scalars(select(InboundEvent.run_id).where(InboundEvent.link_id == link.id, InboundEvent.status.in_(inbound.ACTIVE), InboundEvent.run_id.is_not(None))).all()
+    db.delete(link); audit(db, auth[0].id, "bot.unlinked", f"bot={bot_id}"); db.commit()
+    await inbound.stop_runs(active)
+    return {"ok": True}
+
+# --- Chat bots and webhook triggers -----------------------------------------
+
+def bot_json(b):
+    invite = f"https://discord.com/oauth2/authorize?client_id={b.cursor}&scope=bot&permissions=0" if b.kind == "discord" and b.cursor.isdigit() else None
+    return {"id": b.id, "name": b.name, "kind": b.kind, "agent_id": b.agent_id, "enabled": b.enabled, "username": b.username, "status": b.status, "error": b.error, "invite": invite}
+
+def save_bot(db, b, p, actor, action):
+    if not db.get(Agent, p.agent_id): fail(422, "Choose an agent")
+    token = p.token.strip()
+    if token and not bots.TOKENS[p.kind].fullmatch(token): fail(422, f"That does not look like a {bots.KINDS[p.kind]} bot token")
+    if not token and not b.id: fail(422, "Enter the bot token")
+    old, moved = bots.secret(b) if b.id else "", b.id and b.agent_id != p.agent_id
+    b.name, b.kind, b.agent_id, b.enabled, b.status, b.error = p.name, p.kind, p.agent_id, p.enabled, "", ""
+    b.encrypted_secret = encrypt(json.dumps({"token": token or old}))  # New ciphertext also makes the connection restart.
+    another = b.id and token and re.split(r"[:.]", token)[0] != re.split(r"[:.]", old)[0]
+    if another: b.cursor = b.username = ""
+    try:
+        db.add(b); db.flush()
+    except IntegrityError:
+        db.rollback()
+        fail(409, "A bot with that name already exists")
+    if another: db.execute(delete(BotLink).where(BotLink.bot_id == b.id))  # The first part of a token names the bot.
+    elif moved: db.execute(update(BotLink).where(BotLink.bot_id == b.id).values(chat_id=None))  # The new agent starts a new conversation.
+    audit(db, actor, action, f"bot={b.id} kind={b.kind} agent={b.agent_id} enabled={b.enabled}"); db.commit()
+    return bot_json(b)
+
+def find_bot(db, bot_id):
+    b = db.get(Bot, bot_id)
+    if not b: fail(404, "Bot not found")
+    return b
+
+@app.get("/api/bots")
+def get_bots(auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    return [bot_json(b) for b in db.scalars(select(Bot).order_by(Bot.id))]
+
+@app.post("/api/bots", status_code=201)
+def create_bot(payload: BotPayload, auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    return save_bot(db, Bot(), payload, auth[0].id, "bot.created")
+
+@app.put("/api/bots/{bot_id}")
+def update_bot(bot_id: int, payload: BotPayload, auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    b = find_bot(db, bot_id)
+    if b.kind != payload.kind: fail(422, "Create a new bot to change its type")
+    with db.no_autoflush: return save_bot(db, b, payload, auth[0].id, "bot.updated")
+
+@app.delete("/api/bots/{bot_id}")
+async def delete_bot(bot_id: int, auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    b = find_bot(db, bot_id)
+    active = db.scalars(select(InboundEvent.run_id).join(BotLink, BotLink.id == InboundEvent.link_id).where(BotLink.bot_id == b.id, InboundEvent.status.in_(inbound.ACTIVE), InboundEvent.run_id.is_not(None))).all()
+    db.delete(b); audit(db, auth[0].id, "bot.deleted", f"bot={bot_id}"); db.commit()
+    await inbound.stop_runs(active)
+    return {"ok": True}
+
+def trigger_json(db, t):
+    secret = json.loads(decrypt(t.encrypted_secret))
+    events = db.scalars(select(InboundEvent).where(InboundEvent.trigger_id == t.id).order_by(InboundEvent.id.desc()).limit(5)).all()
+    return {"id": t.id, "name": t.name, "agent_id": t.agent_id, "prompt": t.prompt, "enabled": t.enabled, "path": f"/hooks/{secret['token']}", "signed": bool(secret["signing"]),
+            "events": [{"id": e.id, "status": e.status, "error": e.error, "chat_id": e.chat_id, "created_at": utc(e.created_at), "finished": bool(e.finished_at)} for e in events]}
+
+def own_trigger(db, trigger_id, user_id):
+    t = db.get(Trigger, trigger_id)
+    if not t or t.user_id != user_id: fail(404, "Trigger not found")
+    return t
+
+def seal_trigger(t, token, signing):
+    t.token_hash, t.encrypted_secret = token_hash(token), encrypt(json.dumps({"token": token, "signing": signing}))
+
+def apply_trigger(db, t, p):
+    agent = db.get(Agent, p.agent_id)
+    if not agent or (not agent.enabled and agent.id != t.agent_id): fail(422, "Choose an active agent")
+    saved = json.loads(decrypt(t.encrypted_secret)) if t.encrypted_secret else {"token": secrets.token_urlsafe(32), "signing": ""}
+    t.name, t.agent_id, t.prompt, t.enabled = p.name, p.agent_id, p.prompt, p.enabled
+    seal_trigger(t, saved["token"], p.signing_secret or ("" if p.clear_signing else saved["signing"]))
+
+@app.get("/api/triggers")
+def get_triggers(auth=Depends(current_auth), db: Session = Depends(db_session)):
+    return [trigger_json(db, t) for t in db.scalars(select(Trigger).where(Trigger.user_id == auth[0].id).order_by(Trigger.id)).all()]
+
+@app.post("/api/triggers", status_code=201)
+def create_trigger(payload: TriggerPayload, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    if db.scalar(select(func.count(Trigger.id)).where(Trigger.user_id == auth[0].id)) >= MAX_TRIGGERS: fail(409, f"You can have up to {MAX_TRIGGERS} triggers")
+    t = Trigger(user_id=auth[0].id)
+    apply_trigger(db, t, payload)
+    db.add(t); db.flush(); audit(db, auth[0].id, "trigger.created", f"trigger={t.id} agent={t.agent_id}"); db.commit()
+    return trigger_json(db, t)
+
+@app.put("/api/triggers/{trigger_id}")
+def update_trigger(trigger_id: int, payload: TriggerPayload, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    t = own_trigger(db, trigger_id, auth[0].id)
+    apply_trigger(db, t, payload)
+    audit(db, auth[0].id, "trigger.updated", f"trigger={t.id} enabled={t.enabled}"); db.commit()
+    return trigger_json(db, t)
+
+@app.post("/api/triggers/{trigger_id}/new-address")
+def renew_trigger(trigger_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    t = own_trigger(db, trigger_id, auth[0].id)
+    seal_trigger(t, secrets.token_urlsafe(32), json.loads(decrypt(t.encrypted_secret))["signing"])
+    audit(db, auth[0].id, "trigger.address_changed", f"trigger={t.id}"); db.commit()
+    return trigger_json(db, t)
+
+@app.delete("/api/triggers/{trigger_id}")
+async def delete_trigger(trigger_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    t = own_trigger(db, trigger_id, auth[0].id)
+    audit(db, auth[0].id, "trigger.deleted", f"trigger={t.id}")
+    await inbound.remove_trigger(db, t)
+    return {"ok": True}
+
+@app.post("/hooks/{token}", status_code=202)
+async def receive_hook(token: str, request: Request, db: Session = Depends(db_session)):
+    """Queue a run and answer at once. The address is the credential; a signing secret adds a second check."""
+    t = db.scalar(select(Trigger).where(Trigger.token_hash == token_hash(token)))
+    if not t or not t.enabled or not db.get(User, t.user_id).enabled: fail(404, "Not found")
+    trigger_id = t.id
+    db.rollback()  # Do not hold a transaction while the sender uploads.
+    body = b""
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > inbound.MAX_BODY: fail(413, f"Send at most {inbound.MAX_BODY:,} bytes")
+    t = db.get(Trigger, trigger_id)
+    if not t: fail(404, "Not found")
+    signing = json.loads(decrypt(t.encrypted_secret))["signing"]
+    if signing and not inbound.signed(signing, body, request.headers): fail(401, "Missing or wrong signature")
+    if request.headers.get("x-github-event") == "ping": return {"status": "ready"}
+    try:
+        return {"status": "queued" if inbound.accept(db, t, body, request.headers) else "duplicate"}
+    except inbound.Refused as exc:
+        raise HTTPException(exc.status, str(exc), headers={"Retry-After": "60"})
 
 @app.get("/api/notifications")
 def get_notifications(auth=Depends(current_auth), db: Session = Depends(db_session)):

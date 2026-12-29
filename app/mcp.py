@@ -18,6 +18,7 @@ import re
 from dataclasses import dataclass
 import httpx
 from sqlalchemy import select
+from . import oauth
 from .connectors import target
 from .db import AgentMcpTool, McpServer
 from .security import decrypt
@@ -25,7 +26,7 @@ from .tools import ToolError
 
 MODERN = "2026-07-28"
 LEGACY = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-CLIENT = {"name": "MallardBot", "version": "0.5.0"}
+CLIENT = {"name": "MallardBot", "version": "0.6.0"}
 LIST_TIMEOUT, CALL_TIMEOUT = 30, 60
 MAX_BYTES = 2_000_000
 MAX_TOOLS, MAX_PAGES = 200, 20
@@ -68,12 +69,16 @@ def mirrored(schema):
 
 class Session:
     """One short conversation with a server, pinned to the address that was checked."""
-    def __init__(self, server, protocol):
+    def __init__(self, server, protocol, user_id=None):
+        self.server, self.user_id = server, user_id
         self.secret = json.loads(decrypt(server.encrypted_secret) or "{}")
-        self.header = json.loads(server.config).get("header") or "Authorization"
+        self.oauth = oauth.uses_oauth(server)
+        self.header = "Authorization" if self.oauth else json.loads(server.config).get("header") or "Authorization"
+        self.token = "" if self.oauth else self.secret.get("token", "")
         self.protocol, self.session, self.serial = protocol, "", 0
 
     async def __aenter__(self):
+        if self.oauth: self.token = await oauth.access_token(self.server, self.user_id)
         self.parsed, self.host, ip = await target(self.secret["url"], "MCP server")
         self.address = self.parsed.copy_with(host=ip)
         self.client = httpx.AsyncClient(timeout=CALL_TIMEOUT, trust_env=False, follow_redirects=False)
@@ -83,27 +88,39 @@ class Session:
         await self.client.aclose()
 
     def clean(self, text):
-        token = self.secret.get("token")
-        return text.replace(token, "[hidden]") if token and len(token) >= 8 else text
+        return text.replace(self.token, "[hidden]") if len(self.token) >= 8 else text
 
-    async def post(self, body, extra=()):
+    async def post(self, body, extra=(), renewed=False):
         headers = {"Host": self.parsed.netloc.decode("ascii"), "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream", "User-Agent": "MallardBot/0.5", **dict(extra)}
-        if token := self.secret.get("token"):
+            "Accept": "application/json, text/event-stream", "User-Agent": "MallardBot/0.6", **dict(extra)}
+        if token := self.token:
             headers[self.header] = f"Bearer {token}" if self.header.lower() == "authorization" and " " not in token else token
         if self.protocol: headers["MCP-Protocol-Version"] = self.protocol
         if self.session: headers["Mcp-Session-Id"] = self.session
         request = self.client.build_request("POST", self.address, content=json.dumps(body).encode(), headers=headers, extensions={"sni_hostname": self.host})
+        retry = False
         try:
             response = await self.client.send(request, stream=True)
             try:
-                if response.status_code in (401, 403):
+                asked = oauth.challenge(response.headers) if self.oauth and response.status_code in (401, 403) else {}
+                if self.oauth and response.status_code == 401:
+                    # Refused before anything ran, so this one request can be sent again with a new token.
+                    if renewed: raise oauth.SignInNeeded(oauth.sign_in_message(self.server))
+                    self.token = await oauth.access_token(self.server, self.user_id, rejected=token)
+                    retry = True
+                elif asked.get("error") == "insufficient_scope":
+                    oauth.want_scope(self.server, self.user_id, asked.get("scope", ""))
+                    raise ToolError(f"{self.server.name} needs more access for this. Sign in to it again under Settings, Your connected accounts.")
+                elif self.oauth and response.status_code == 403:
+                    raise ToolError("Your account is not allowed to do this on the MCP server (HTTP 403).")
+                elif response.status_code in (401, 403):
                     raise ToolError(f"The MCP server refused access (HTTP {response.status_code}). Check its saved token.")
                 if response.status_code in (429, 502, 503, 504):
                     raise ToolError(f"The MCP server is unavailable (HTTP {response.status_code}). Try again later.")
-                return response, await self._message(response, body.get("id"))
+                if not retry: return response, await self._message(response, body.get("id"))
             finally:
                 await response.aclose()
+            return await self.post(body, extra, renewed=True)
         except httpx.TimeoutException:
             raise TimeoutError
         except httpx.HTTPError:
@@ -176,7 +193,7 @@ def usable(tool):
     description = tool.get("description")
     return {"name": name, "description": description if isinstance(description, str) else "", "schema": {"type": "object", **schema}}, ""
 
-async def list_tools(server):
+async def list_tools(server, user_id=None):
     """(protocol, tools, skipped reasons). Tries the current protocol first, then the initialize handshake."""
     async def pages(session):
         found, cursor = [], None
@@ -188,7 +205,7 @@ async def list_tools(server):
             if not cursor or len(found) > MAX_TOOLS: break
         return found
     try:
-        async with asyncio.timeout(LIST_TIMEOUT), Session(server, MODERN) as session:
+        async with asyncio.timeout(LIST_TIMEOUT), Session(server, MODERN, user_id) as session:
             try:
                 found = await pages(session)
             except RpcError:
@@ -219,7 +236,7 @@ def result_text(result):
     if not parts and "structuredContent" in result: parts.append(json.dumps(result["structuredContent"], ensure_ascii=False))
     return "\n".join(parts) or "The tool finished without any output"
 
-async def call_tool(server, tool, arguments):
+async def call_tool(server, tool, arguments, user_id=None):
     """Send one call, exactly once. A failed call is never repeated, because it may have taken effect."""
     headers = {}
     if server.protocol == MODERN:
@@ -228,7 +245,7 @@ async def call_tool(server, tool, arguments):
             for key in path: value = value.get(key) if isinstance(value, dict) else None
             if value is not None: headers[f"Mcp-Param-{name}"] = encode_header(value)
     try:
-        async with asyncio.timeout(CALL_TIMEOUT), Session(server, server.protocol) as session:
+        async with asyncio.timeout(CALL_TIMEOUT), Session(server, server.protocol, user_id) as session:
             if server.protocol != MODERN: await session.initialize()
             result = await session.request("tools/call", {"name": tool["name"], "arguments": arguments}, headers)
             await session.finish()
@@ -274,7 +291,7 @@ class McpTool:
         return None if isinstance(required, list) and any(r not in arguments for r in required) else arguments
 
     async def run(self, user_id, arguments):
-        return await call_tool(self.server, self.definition, arguments)
+        return await call_tool(self.server, self.definition, arguments, user_id)
 
 def granted(db, agent_id):
     result = {}

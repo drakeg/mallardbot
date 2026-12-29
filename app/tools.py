@@ -4,6 +4,7 @@ Tools are denied by default: an administrator grants each one to an agent, and
 tools marked needs_approval also require the chat owner to approve every call.
 """
 import asyncio
+import base64
 import ipaddress
 import os
 import re
@@ -198,7 +199,7 @@ async def fetch_url(url: str) -> str:
                     raise ToolError(f"Redirected to a different site: {url[:500]}. Request that URL separately if needed.")
                 async with httpx.AsyncClient(timeout=FETCH_TIMEOUT, trust_env=False, follow_redirects=False) as client:
                     request = client.build_request("GET", parsed.copy_with(host=ip),
-                        headers={"Host": parsed.netloc.decode("ascii"), "User-Agent": "MallardBot/0.5", "Accept": "text/*, application/json"},
+                        headers={"Host": parsed.netloc.decode("ascii"), "User-Agent": "MallardBot/0.6", "Accept": "text/*, application/json"},
                         extensions={"sni_hostname": parsed.raw_host.decode("ascii")})
                     response = await client.send(request, stream=True)
                     try:
@@ -224,21 +225,80 @@ async def fetch_url(url: str) -> str:
     except (httpx.HTTPError, httpx.InvalidURL, TimeoutError, OSError, ValueError):
         raise ToolError("The page could not be fetched")
 
-# --- Public GitHub repository actions ---------------------------------------
+# --- GitHub repository actions ----------------------------------------------
 
+GITHUB = "https://github.com"
 GITHUB_REPO = re.compile(r"https://github\.com/([A-Za-z0-9][A-Za-z0-9-]{0,99})/([A-Za-z0-9_][A-Za-z0-9_.-]{0,99})/?")
+BRANCH = re.compile(r"(?!.*(\.\.|//|/\.|\.lock(/|$)))[A-Za-z0-9_][A-Za-z0-9_./-]{0,199}(?<![./])")
 CLONE_TIMEOUT = 90
+GIT_TIMEOUT = 30
+MAX_GIT_OUTPUT = 100_000
+# Only HTTPS, no redirects, no hooks, no helpers. Repository contents cannot change these.
+GIT_FLAGS = ("protocol.allow=never", "protocol.https.allow=always", "http.followRedirects=false", "core.hooksPath=/dev/null",
+    "core.symlinks=false", "core.fileMode=false", "core.fsmonitor=false", "core.quotePath=false", "gc.auto=0", "maintenance.auto=false")
+GIT_LOCKS = ("index.lock", "HEAD.lock", "shallow.lock", "packed-refs.lock")
 
 def repo_location(url):
     match = GITHUB_REPO.fullmatch(url)
     if not match:
-        raise ToolError("Use a public GitHub HTTPS repository URL, without credentials or extra parameters.")
+        raise ToolError("Use a GitHub HTTPS repository URL, without credentials or extra parameters.")
     owner, name = match.groups()
     if name.endswith(".git"):
         name = name[:-4]
     if not name or name in (".", "..") or name.lower() == ".git":
         raise ToolError("Invalid repository name")
-    return f"https://github.com/{owner}/{name}.git", f"repositories/{owner.lower()}/{name.lower()}"
+    return f"{GITHUB}/{owner}/{name}.git", f"repositories/{owner.lower()}/{name.lower()}"
+
+async def run_git(root, args, cwd, network=False, token="", timeout=GIT_TIMEOUT):
+    """(exit code, output). Starts without any of the host's Git settings, keys or credentials."""
+    git = shutil.which("git")
+    if not git:
+        raise ToolError("Git is not installed on the MallardBot server.")
+    flags = list(GIT_FLAGS)
+    env = {"PATH": os.defpath, "HOME": "/nonexistent", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_ATTR_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/false", "GIT_OPTIONAL_LOCKS": "0"}
+    if network:
+        _, ip = await public_target(GITHUB)
+        flags.append(f"http.curloptResolve=github.com:443:{f'[{ip}]' if ':' in ip else ip}")
+        if token:  # Through the environment, for this host only: never in the command line or the repository.
+            basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+            env |= {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"http.{GITHUB}/.extraHeader", "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}"}
+    process = await asyncio.create_subprocess_exec(git, *(x for f in flags for x in ("-c", f)), *args, env=env, cwd=cwd,
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
+    output = bytearray()
+    async def collect():
+        while chunk := await process.stdout.read(65536):
+            output.extend(chunk[:MAX_GIT_OUTPUT - len(output)])
+    reader = asyncio.create_task(collect())
+    try:
+        async with asyncio.timeout(timeout):
+            while process.returncode is None:
+                check_quota(root)
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=.25)
+                except TimeoutError:
+                    continue
+            await reader
+        return process.returncode, output.decode("utf-8", "replace")
+    except TimeoutError:
+        raise ToolError("Git timed out.")
+    finally:
+        if process.returncode is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            await process.wait()
+            # Our own process held these, and it is gone.
+            for name in GIT_LOCKS: (Path(cwd) / ".git" / name).unlink(missing_ok=True)
+        reader.cancel()
+
+async def with_access(user_id, attempt):
+    """Try without credentials, then with the person's GitHub token. attempt(token) returns an exit code."""
+    from .github import token
+    code = await attempt("")
+    if code and (own := token(user_id)): code = await attempt(own)
+    return code
 
 async def clone_repository(user_id, url):
     canonical, relative = repo_location(url)
@@ -247,35 +307,14 @@ async def clone_repository(user_id, url):
     if target.exists():
         raise ToolError(f"{relative} already exists. Nothing was overwritten.")
     check_quota(root)
-    git = shutil.which("git")
-    if not git:
-        raise ToolError("Git is not installed on the MallardBot server.")
     stage = Path(tempfile.mkdtemp(prefix=".clone-", dir=root))
-    process = None
+    async def attempt(token):
+        shutil.rmtree(stage / "repo", ignore_errors=True)
+        return (await run_git(root, ["clone", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules", "--template=",
+            "--", canonical, str(stage / "repo")], stage, network=True, token=token, timeout=CLONE_TIMEOUT))[0]
     try:
-        _, ip = await public_target(canonical)
-        address = f"[{ip}]" if ":" in ip else ip
-        # No ambient SSH keys, credential helpers, proxy or Git configuration.
-        env = {"PATH": os.defpath, "HOME": str(stage), "LC_ALL": "C",
-            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/false"}
-        async with asyncio.timeout(CLONE_TIMEOUT):
-            process = await asyncio.create_subprocess_exec(git,
-                "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
-                "-c", "http.followRedirects=false", "-c", f"http.curloptResolve=github.com:443:{address}",
-                "-c", "core.hooksPath=/dev/null", "-c", "core.symlinks=false",
-                "clone", "--depth=1", "--no-tags", "--no-recurse-submodules", "--template=",
-                "--", canonical, str(stage / "repo"), env=env, cwd=stage,
-                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
-            while process.returncode is None:
-                check_quota(root)
-                try:
-                    await asyncio.wait_for(process.wait(), timeout=.25)
-                except TimeoutError:
-                    continue
-            if process.returncode:
-                raise ToolError("Git clone failed. Check that the repository is public, exists, and is reachable. Redirects are not allowed.")
+        if await with_access(user_id, attempt):
+            raise ToolError("Git clone failed. Check that the repository exists and is reachable. For a private one, connect a GitHub token with access to it under Settings.")
         check_quota(root)
         if not (stage / "repo" / ".git").is_dir():
             raise ToolError("Git did not create a repository.")
@@ -286,26 +325,94 @@ async def clone_repository(user_id, url):
         # Atomic publish on the same volume, after successful clone only.
         os.rename(stage / "repo", target)
         return f"Cloned {canonical} into {relative}. Use list_files and read_file to inspect it. Shallow clone of the default branch; no submodules or code execution."
-    except TimeoutError:
-        raise ToolError("Repository clone timed out.")
     except OSError:
         raise ToolError("Could not clone into the workspace.")
     finally:
-        if process is not None and process.returncode is None:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            await process.wait()
         shutil.rmtree(stage, ignore_errors=True)
 
-def remove_repository(user_id, path):
-    parts = path.split("/")
+def repository(user_id, path):
+    """(folder, GitHub address) of a cloned repository. The address comes from the folder name, never from files in it."""
+    parts = path.rstrip("/").split("/")
     if len(parts) != 3 or parts[0] != "repositories":
         raise ToolError("Use the exact repositories/owner/repo folder.")
-    target = safe_path(user_id, path)
-    if not (target / ".git").is_dir():
+    target = safe_path(user_id, "/".join(parts))
+    if (target / ".git").is_symlink() or not (target / ".git").is_dir():
         raise ToolError("Managed repository not found.")
+    return target, f"{GITHUB}/{parts[1]}/{parts[2]}.git"
+
+async def local_git(user_id, target, *args, ok=(0,)):
+    """Output of a command that stays on this server."""
+    code, output = await run_git(workspace(user_id), ["--git-dir", str(target / ".git"), "--work-tree", str(target), *args], target)
+    if code not in ok:
+        raise ToolError("Git could not read this repository.")
+    return output
+
+def branch_name(value):
+    if not BRANCH.fullmatch(value) or value == "HEAD":
+        raise ToolError("Invalid branch name")
+    return value
+
+async def has_branch(user_id, target, name):
+    code, _ = await run_git(workspace(user_id), ["--git-dir", str(target / ".git"), "show-ref", "--verify", "--quiet", f"refs/heads/{name}"], target)
+    return code == 0
+
+async def git_status(user_id, path):
+    target, _ = repository(user_id, path)
+    changes = await local_git(user_id, target, "status", "--porcelain=v1", "--untracked-files=all")
+    branch = (await local_git(user_id, target, "symbolic-ref", "--quiet", "--short", "HEAD", ok=(0, 1))).strip() or "none (detached)"
+    commit = (await local_git(user_id, target, "log", "-1", "--format=%h %ad %an: %s", "--date=short")).strip()
+    return f"Branch: {branch}\nLast commit: {commit}\n" + (f"Changes (M modified, D deleted, ?? new):\n{changes}" if changes.strip() else "No local changes.")
+
+async def git_diff(user_id, path, against="", file=""):
+    target, _ = repository(user_id, path)
+    if file: safe_path(user_id, f"{path.rstrip('/')}/{file}")
+    base = "HEAD"
+    if against:
+        if not await has_branch(user_id, target, branch_name(against)):
+            raise ToolError(f"There is no local branch {against}. Switch to it once with git_switch to download it.")
+        base = f"refs/heads/{against}"
+    only = ["--", f":(literal){file}"] if file else ["--"]
+    diff = await local_git(user_id, target, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--stat", "--patch", base, *only)
+    new = await local_git(user_id, target, "ls-files", "--others", "--exclude-standard", *only)
+    return (diff.strip("\n") or "No differences in tracked files.") + (f"\n\nNew files, not in the diff:\n{new}" if new.strip() else "")
+
+async def remote_branches(user_id, target, address):
+    found = []
+    async def attempt(token):
+        code, output = await run_git(workspace(user_id), ["ls-remote", "--heads", "--", address], target, network=True, token=token)
+        found[:] = [line.split("refs/heads/", 1)[1] for line in output.splitlines() if "refs/heads/" in line]
+        return code
+    if await with_access(user_id, attempt):
+        raise ToolError("Could not reach the repository on GitHub. A private one needs your GitHub token, under Settings.")
+    return found
+
+async def git_branches(user_id, path):
+    target, address = repository(user_id, path)
+    local = (await local_git(user_id, target, "for-each-ref", "--format=%(refname:lstrip=2)%(if)%(HEAD)%(then) (current)%(end)", "refs/heads")).strip()
+    try: remote = "\n".join((await remote_branches(user_id, target, address))[:300]) or "none"
+    except ToolError as exc: remote = str(exc)
+    return f"In the workspace:\n{local}\n\nOn GitHub:\n{remote}"
+
+async def git_switch(user_id, path, branch, create=False):
+    target, address = repository(user_id, path)
+    exists = await has_branch(user_id, target, branch_name(branch))
+    args = ["switch", "--quiet", "--no-guess", branch]
+    if create:
+        if exists: raise ToolError(f"The branch {branch} already exists")
+        args = ["switch", "--quiet", "--no-track", "-c", branch]
+    elif not exists:
+        if branch not in await remote_branches(user_id, target, address): raise ToolError(f"There is no branch {branch} on GitHub. Set create to start a new local one.")
+        async def attempt(token):
+            return (await run_git(workspace(user_id), ["--git-dir", str(target / ".git"), "fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+                "--", address, f"+refs/heads/{branch}:refs/remotes/origin/{branch}"], target, network=True, token=token, timeout=CLONE_TIMEOUT))[0]
+        if await with_access(user_id, attempt): raise ToolError("Could not download that branch from GitHub.")
+        args = ["switch", "--quiet", "--no-track", "-c", branch, f"refs/remotes/origin/{branch}"]
+    code, _ = await run_git(workspace(user_id), ["--git-dir", str(target / ".git"), "--work-tree", str(target), *args], target)
+    if code: raise ToolError("Git did not switch, usually because local changes would be lost. Review them with git_diff.")
+    return f"{path} is now on {'the new local ' if create else ''}branch {branch}. GitHub was not changed."
+
+def remove_repository(user_id, path):
+    target, _ = repository(user_id, path)
     shutil.rmtree(target)
     return f"Removed {path} and its local changes. The remote repository was not changed."
 
@@ -323,7 +430,15 @@ class UrlArgs(Args):
     url: str = Field(min_length=8, max_length=2000, description="Full public http(s) URL")
 
 class CloneArgs(Args):
-    url: str = Field(min_length=8, max_length=300, description="Public GitHub HTTPS repository URL, for example https://github.com/owner/repo")
+    url: str = Field(min_length=8, max_length=300, description="GitHub HTTPS repository URL, for example https://github.com/owner/repo")
+class RepoArgs(Args):
+    path: str = Field(min_length=1, max_length=300, description="Cloned repository folder: repositories/owner/repo")
+class DiffArgs(RepoArgs):
+    against: str = Field(default="", max_length=200, description="Local branch to compare with. Leave empty to compare with the last commit")
+    file: str = Field(default="", max_length=300, description="Limit to this file or folder inside the repository")
+class SwitchArgs(RepoArgs):
+    branch: str = Field(min_length=1, max_length=200, description="Branch to work on")
+    create: bool = Field(default=False, description="true starts a new local branch from the current one")
 
 class HandoffArgs(Args):
     agent: str = Field(max_length=100, description="Name of the agent to hand the conversation to")
@@ -352,6 +467,15 @@ async def _fetch(user_id, args):
 
 async def _clone(user_id, args):
     return await clone_repository(user_id, args.url)
+
+async def _git_status(user_id, args):
+    return await git_status(user_id, args.path)
+async def _git_diff(user_id, args):
+    return await git_diff(user_id, args.path, args.against, args.file)
+async def _git_branches(user_id, args):
+    return await git_branches(user_id, args.path)
+async def _git_switch(user_id, args):
+    return await git_switch(user_id, args.path, args.branch, args.create)
 
 async def _remove_repo(user_id, args):
     return remove_repository(user_id, args.path)
@@ -393,7 +517,11 @@ REGISTRY = {t.name: t for t in (
     Tool("read_file", "Read workspace files", "Read a text file from the user's workspace. No additional approval is needed.", PathArgs, False, _read),
     Tool("write_file", "Write workspace files", "Create or replace a text file in the user's workspace. Call the tool; the app handles any required approval.", WriteArgs, True, _write),
     Tool("fetch_url", "Fetch web pages", "Fetch a public web page as text. The user must approve.", UrlArgs, True, _fetch),
-    Tool("git_clone", "Clone GitHub repositories", "Actually clone a public GitHub repository into the user workspace. The app handles any required approval. Use this when asked to clone, not just describe a command.", CloneArgs, True, _clone),
+    Tool("git_clone", "Clone GitHub repositories", "Actually clone a GitHub repository into the user workspace. Private repositories work when the user has connected GitHub. The app handles any required approval. Use this when asked to clone, not just describe a command.", CloneArgs, True, _clone),
+    Tool("git_status", "Show repository status", "Show a cloned repository's branch, last commit and changed files. No additional approval is needed.", RepoArgs, False, _git_status),
+    Tool("git_diff", "Show repository changes", "Show the changes in a cloned repository since its last commit, or compared with another local branch. No additional approval is needed.", DiffArgs, False, _git_diff),
+    Tool("git_branches", "List repository branches", "List a cloned repository's branches, in the workspace and on GitHub. No additional approval is needed.", RepoArgs, False, _git_branches),
+    Tool("git_switch", "Switch repository branches", "Switch a cloned repository to another branch, downloading it if needed, or start a new local branch. The app handles the required approval. Never changes GitHub.", SwitchArgs, True, _git_switch),
     Tool("git_remove", "Remove cloned repositories", "Delete a local cloned repository and all local changes. Requires approval. Does not modify GitHub.", PathArgs, True, _remove_repo),
     Tool("send_message", "Send messages", "Send a message to a destination the administrator configured. The user must approve.", SendArgs, True, _send),
     REMEMBER,

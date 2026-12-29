@@ -3,6 +3,7 @@ const $ = (sel, root=document) => root.querySelector(sel);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
 let state = {claimed:true, user:null, agents:[], chats:[], branding:{site_name:"MallardBot",accent_color:"#5bd5bd"}};
 let mcpServers=[], editingMcp=null, health=null, modelNote="", memoryEdit=null, tools=[], files=[], live=new Map(), pollTimer;
+let accounts={mcp:[],github:null,bots:[]}, bots=[], editingBot=null, triggers=[], editingTrigger=null, linkCode=null;
 let providers=[], users=[], audits=[], screen="home", chatId=null, chatData=null, editId=null, editingProvider=null, schedules=[], connectors=[], editingConnector=null, inbox={unread:0,items:[]}, inboxTimer, editingSchedule=null, scheduleTimer, discovered=[], discoveredProvider=null, toastTimer;
 const admin = () => state.user && ["owner","admin"].includes(state.user.role);
 const brand = () => esc(state.branding.site_name);
@@ -24,9 +25,9 @@ async function refresh() {
   state=await api("/api/state");
   document.documentElement.style.setProperty("--accent",state.branding.accent_color);
   if(state.user){
-    [providers,state.agents,state.chats,tools,schedules,connectors,inbox]=await Promise.all([api("/api/providers"),api("/api/agents"),api("/api/chats"),api("/api/tools"),api("/api/schedules"),api("/api/connectors"),api("/api/notifications")]);
+    [providers,state.agents,state.chats,tools,schedules,connectors,inbox,accounts,triggers]=await Promise.all([api("/api/providers"),api("/api/agents"),api("/api/chats"),api("/api/tools"),api("/api/schedules"),api("/api/connectors"),api("/api/notifications"),api("/api/accounts"),api("/api/triggers")]);
     watchInbox();
-    if(admin())[users,mcpServers]=await Promise.all([api("/api/users"),api("/api/mcp-servers")]);
+    if(admin())[users,mcpServers,bots]=await Promise.all([api("/api/users"),api("/api/mcp-servers"),api("/api/bots")]);
   }
   render();
 }
@@ -48,7 +49,7 @@ function authScreen() {
     '<form id="auth-form"><div class="field"><label for="username">Username</label><input id="username" name="username" autocomplete="username" required minlength="3" maxlength="80"></div>'+
     '<div class="field"><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="'+(setup?"new-password":"current-password")+'" required minlength="12"></div>'+
     '<button class="button primary" type="submit">'+(setup?"Create owner account":"Sign in")+'</button></form>'+
-    '<p class="hint">'+(setup?"For security, claim this installation on a trusted local or private network.":"Your AI providers run under your own accounts or on your own hardware.")+'</p></div>'+
+    '<p class="hint">'+(setup?"For security, claim this installation on a trusted local or private network.":"Your AI providers run under your own accounts or on your own hardware.")+'</p>'+(setup?"":'<details class="hint"><summary>Forgot your password?</summary><p>Whoever runs this server can set a new one. In the MallardBot folder on the server:</p><pre>docker compose exec mallardbot python -m app.recover</pre><p>That resets the owner. Add a username to reset someone else.</p></details>')+'</div>'+
     '<p class="auth-caption">Your AI. Your models. Your flock.</p></div></div>';
 }
 function sidebar() {
@@ -171,17 +172,17 @@ function chatScreen(){
 const CALL_LABEL={pending:"Needs your approval",approved:"Approved",executing:"Working…",done:"Done",error:"Failed",denied:"Not run",cancelled:"Stopped"};
 function toolCard(c){
  const label=c.label||(tools.find(t=>t.name===c.tool)||{}).label||(c.tool==="hand_off"?"Handoff":c.tool), pending=c.status==="pending"&&!busy();
- const names={url:"Source URL",path:"Workspace path",content:"Proposed file content",connector:"Destination",note:"Memory to add",subject:"Subject",message:"Message"};
+ const names={url:"Source URL",path:"Workspace path",content:"Proposed file content",connector:"Destination",note:"Memory to add",subject:"Subject",message:"Message",branch:"Branch",create:"Start a new branch",against:"Compare with",file:"File"};
  const scope=c.scope_approved?' <span class="pill">Allowed for chat</span>':"";
  return '<div class="tool-card '+esc(c.status)+'"><div class="space"><strong>'+esc(label)+'</strong><span class="pill">'+esc(CALL_LABEL[c.status]||c.status)+'</span></div>'+scope+
   (c.note?'<p class="tool-purpose">'+esc(c.note)+'</p>':"")+
-  Object.entries(c.arguments).map(([k,v])=>'<div class="tool-arg-label">'+esc(names[k]||k)+'</div><pre>'+esc(typeof v==="string"?v:JSON.stringify(v))+'</pre>').join("")+
+  Object.entries(c.arguments).filter(([k,v])=>c.label||v!=="").map(([k,v])=>'<div class="tool-arg-label">'+esc(names[k]||k)+'</div><pre>'+esc(typeof v==="string"?v:JSON.stringify(v))+'</pre>').join("")+
   (c.preview?'<div class="tool-arg-label">Proposed changes</div><pre class="tool-diff">'+esc(c.preview)+'</pre>':"")+
   (c.result?'<details'+(c.result.length<600?' open':'')+'><summary>Result</summary><pre>'+esc(c.result)+'</pre></details>':"")+
   (pending?'<div class="actions">'+button("Allow once","approve-call","primary small",'data-id="'+c.id+'"')+
     (c.can_allow_workspace?button("Allow for this chat","allow-workspace","small",'data-id="'+c.id+'"'):"")+
     button("Deny","deny-call","small",'data-id="'+c.id+'"')+'</div>'+
-    (c.can_allow_workspace?'<p class="hint">Allow for this chat covers granted repository cloning and file creation or replacement, including future turns. Repository deletion, web requests, MCP tools, memory and sending messages still require individual approval.</p>':""):"")+'</div>';
+    (c.can_allow_workspace?'<p class="hint">Allow for this chat covers granted repository cloning and file creation or replacement, including future turns. Switching branches, repository deletion, web requests, MCP tools, memory and sending messages still require individual approval.</p>':""):"")+'</div>';
 }
 function filesScreen(){
  return '<main class="content"><div class="space"><div><p class="eyebrow">Private workspace</p><h1>Your files.</h1><p class="lede">Files and cloned repositories that agents with file tools can use in your conversations. Other users cannot see them.</p></div>'+
@@ -190,7 +191,7 @@ function filesScreen(){
   '<a class="button small" download="'+esc(f.path.split("/").pop())+'" href="/api/files/content?path='+encodeURIComponent(f.path)+'">Download</a>'+button("Delete","delete-file","small danger",'data-path="'+esc(f.path)+'"')+'</div></div>').join("")+'</div>':
  '<div class="empty"><div class="big">▤</div><h2>No files yet</h2><p class="lede">Add notes, CSVs or documents saved as text, up to 1 MB each.</p></div>')+'</main>';
 }
-const waitingCount = () => schedules.filter(s=>s.jobs.some(j=>j.status==="waiting")).length;
+const waitingCount = () => schedules.filter(s=>s.jobs.some(j=>j.status==="waiting")).length+triggers.filter(t=>t.events.some(e=>e.status==="waiting")).length;
 const DAYS=["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];
 const JOB_LABEL={queued:"Queued",running:"Running",waiting:"Needs approval",completed:"Done",error:"Failed",cancelled:"Stopped",skipped:"Skipped"};
 const when = t => t?new Date(t).toLocaleString([],{dateStyle:"medium",timeStyle:"short"}):"";
@@ -206,12 +207,31 @@ function jobRow(j){
 }
 function schedulesScreen(){
  if(editingSchedule!==null)return scheduleEditor();
+ if(editingTrigger!==null)return triggerEditor();
  return '<main class="content"><div class="space"><div><p class="eyebrow">Automation</p><h1>Work on a schedule.</h1><p class="lede">Run an agent at set times. Tools that ask first still wait for your approval.</p></div>'+
  button("＋ New schedule","create-schedule","primary",state.agents.some(a=>a.enabled)?"":"disabled")+'</div>'+
  (schedules.length?schedules.map(s=>'<section class="panel section" data-schedule="'+s.id+'"><div class="space"><div><h3>'+esc(s.name)+'</h3><p class="hint">'+esc(timing(s))+' · '+esc((state.agents.find(a=>a.id===s.agent_id)||{}).name||"Agent")+'<br>'+(s.enabled?"Next run "+esc(when(s.next_due_at)):"Paused")+'</p></div>'+
   '<div class="actions">'+button("Run now","run-schedule","small",'data-id="'+s.id+'"')+button(s.enabled?"Pause":"Resume","toggle-schedule","small",'data-id="'+s.id+'"')+button("Edit","edit-schedule","small",'data-id="'+s.id+'"')+'</div></div>'+
   (s.jobs.length?s.jobs.slice(0,5).map(jobRow).join(""):'<p class="hint">No runs yet.</p>')+'</section>').join(""):
- '<div class="empty"><div class="big">◷</div><h2>No schedules yet</h2><p class="lede">'+(state.agents.some(a=>a.enabled)?"Try a weekday morning summary of your workspace files.":"Create an active agent first.")+'</p></div>')+'</main>';
+ '<div class="empty"><div class="big">◷</div><h2>No schedules yet</h2><p class="lede">'+(state.agents.some(a=>a.enabled)?"Try a weekday morning summary of your workspace files.":"Create an active agent first.")+'</p></div>')+triggersPanel()+'</main>';
+}
+function triggersPanel(){
+ return '<div class="space section"><div><h2>Webhook triggers</h2><p class="hint">Start an agent when another system calls an address, such as GitHub, a form or a home automation.</p></div>'+button("＋ New trigger","create-trigger","",state.agents.some(a=>a.enabled)?"":"disabled")+'</div>'+
+ triggers.map(t=>'<section class="panel section" data-trigger="'+t.id+'"><div class="space"><div><h3>'+esc(t.name)+'</h3><p class="hint">'+esc((state.agents.find(a=>a.id===t.agent_id)||{}).name||"Agent")+(t.signed?" · Signature required":"")+(t.enabled?"":" · Off")+'</p></div><div class="actions">'+button("Edit","edit-trigger","small",'data-id="'+t.id+'"')+'</div></div>'+
+  copyBox("Address (keep it private: anyone who has it can start this agent)",location.origin+t.path)+
+  (t.events.length?t.events.map(e=>'<div class="listrow"><div><strong>'+esc(when(e.created_at))+'</strong>'+(e.error?'<p>'+esc(e.error)+'</p>':"")+'</div><div class="actions"><span class="pill">'+esc(JOB_LABEL[e.status]||e.status)+'</span>'+(e.chat_id?button(e.status==="waiting"?"Review":"Open","open-chat","small"+(e.status==="waiting"?" primary":""),'data-id="'+e.chat_id+'"'):"")+'</div></div>').join(""):'<p class="hint">No calls yet.</p>')+'</section>').join("");
+}
+const copyBox = (label,value) => '<div class="field"><label>'+esc(label)+'</label><div class="inline"><input readonly value="'+esc(value)+'"><button type="button" class="button small" data-action="copy">Copy</button></div></div>';
+function triggerEditor(){
+ const t=triggers.find(x=>x.id===editingTrigger)||{name:"",prompt:"",enabled:true,signed:false};
+ return '<main class="content form-width"><div class="space"><div><p class="eyebrow">Automation</p><h1>'+(t.id?"Edit trigger":"New webhook trigger")+'</h1></div>'+button("Cancel","cancel-edit","small")+'</div>'+
+ '<form id="trigger-form" class="panel"><div class="field"><label for="t-name">Name</label><input id="t-name" name="name" required minlength="2" maxlength="80" value="'+esc(t.name)+'" placeholder="New issue"></div>'+
+ '<div class="field"><label for="t-agent">Agent</label><select id="t-agent" name="agent_id">'+state.agents.filter(a=>a.enabled||a.id===t.agent_id).map(a=>'<option value="'+a.id+'" '+(a.id===t.agent_id?"selected":"")+'>'+esc(a.name)+(a.enabled?"":" (paused)")+'</option>').join("")+'</select></div>'+
+ '<div class="field"><label for="t-prompt">What should it do?</label><textarea id="t-prompt" name="prompt" required maxlength="20000" rows="5" placeholder="Summarize this issue and suggest a priority.">'+esc(t.prompt)+'</textarea><p class="hint">What the caller sends is added below this, marked as untrusted. Tools that ask first still wait for you.</p></div>'+
+ '<div class="field"><label for="t-secret">Signing secret '+(t.signed?"(saved — leave blank to keep)":"(optional)")+'</label><input id="t-secret" name="signing_secret" type="password" autocomplete="new-password" maxlength="500"><p class="hint">Use the same secret in GitHub’s webhook settings. Calls without a valid signature are then refused.</p></div>'+
+ (t.signed?'<label class="checklabel"><input type="checkbox" name="clear_signing"> Stop requiring a signature</label>':"")+
+ '<label class="checklabel"><input type="checkbox" name="enabled" '+(t.enabled?"checked":"")+'> Active</label>'+
+ '<div class="actions"><button class="button primary" type="submit">Save trigger</button>'+(t.id?button("Replace address","renew-trigger","",'type="button" data-id="'+t.id+'"')+button("Delete","delete-trigger","danger",'type="button" data-id="'+t.id+'"'):"")+'</div></form></main>';
 }
 function scheduleEditor(){
  const s=schedules.find(x=>x.id===editingSchedule)||{name:"",prompt:"",every_minutes:null,at_time:"08:00",days:[0,1,2,3,4],timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||"UTC",enabled:true};
@@ -229,7 +249,7 @@ function scheduleEditor(){
  '<label class="checklabel"><input type="checkbox" name="enabled" '+(s.enabled?"checked":"")+'> Active</label>'+
  '<div class="actions"><button class="button primary" type="submit">Save schedule</button>'+(s.id?button("Delete","delete-schedule","danger",'type="button" data-id="'+s.id+'"'):"")+'</div></form></main>';
 }
-async function loadSchedules(){schedules=await api("/api/schedules");if(screen==="schedules"&&editingSchedule===null)render();watchSchedules();}
+async function loadSchedules(){[schedules,triggers]=await Promise.all([api("/api/schedules"),api("/api/triggers")]);if(screen==="schedules"&&editingSchedule===null&&editingTrigger===null&&!document.activeElement?.readOnly)render();watchSchedules();}
 function watchSchedules(){
  clearTimeout(scheduleTimer);
  if(screen==="schedules"&&state.user)scheduleTimer=setTimeout(()=>{if(screen==="schedules")loadSchedules().catch(()=>watchSchedules());},5000);
@@ -256,12 +276,12 @@ function watchInbox(){
  },20000);
 }
 function inboxScreen(){
- return '<main class="content"><div class="space"><div><p class="eyebrow">Notifications</p><h1>What needs you.</h1><p class="lede">Scheduled runs that failed or wait for approval. To get them elsewhere too, choose a connector in Settings.</p></div>'+
+ return '<main class="content"><div class="space"><div><p class="eyebrow">Notifications</p><h1>What needs you.</h1><p class="lede">Scheduled, webhook and chat bot runs that failed or wait for approval. To get them elsewhere too, choose a connector in Settings.</p></div>'+
  (inbox.unread?button("Mark all read","read-all"):"")+'</div>'+
  (inbox.items.length?'<div class="panel">'+inbox.items.map(n=>'<div class="listrow"><div><strong>'+esc(n.title)+'</strong><p>'+esc(when(n.created_at))+(n.delivery==="failed"?" · Not delivered: "+esc(n.delivery_error):n.delivery==="pending"?" · Sending":n.delivery==="sent"?" · Sent":"")+'</p></div><div class="actions">'+(n.read?"":'<span class="pill">New</span>')+
   (n.chat_id?button("Open","open-notification","small",'data-id="'+n.id+'"'):"")+'</div></div>').join("")+'</div>':'<div class="empty"><div class="big">✓</div><h2>All clear</h2></div>')+'</main>';
 }
-const KIND={webhook:"Webhook",slack:"Slack",discord:"Discord",email:"Email"};
+const KIND={webhook:"Webhook",slack:"Slack",discord:"Discord",email:"Email",telegram:"Telegram"};
 function connectorsPanel(){
  return '<div class="panel section"><div class="space"><h3>Connectors</h3>'+button("＋ Add connector","create-connector","small")+'</div>'+
  (connectors.length?connectors.map(c=>'<div class="listrow"><div><strong>'+esc(c.name)+'</strong><p>'+esc(KIND[c.kind])+' · '+esc(c.kind==="email"?c.config.to_addrs.join(", "):c.config.host)+(c.enabled?"":" · Off")+'</p></div><div class="actions">'+button("Send test","test-connector","small",'data-id="'+c.id+'"')+button("Edit","edit-connector","small",'data-id="'+c.id+'"')+'</div></div>').join(""):
@@ -269,22 +289,56 @@ function connectorsPanel(){
 }
 function mcpPanel(){
  return '<div class="panel section"><div class="space"><h3>MCP servers</h3>'+button("＋ Add MCP server","create-mcp","small")+'</div>'+
- (mcpServers.length?mcpServers.map(s=>'<div class="listrow"><div><strong>'+esc(s.name)+'</strong><p>'+esc(s.host)+(s.enabled?"":" · Off")+' · '+(s.error?esc(s.error):s.checked_at?s.tools.length+' tools, loaded '+esc(when(s.checked_at)):"Tools not loaded yet")+'</p>'+
+ (mcpServers.length?mcpServers.map(s=>'<div class="listrow"><div><strong>'+esc(s.name)+'</strong><p>'+esc(s.host)+(s.enabled?"":" · Off")+(s.auth==="oauth"?" · Personal sign-in":"")+' · '+(s.error?esc(s.error):s.checked_at?s.tools.length+' tools, loaded '+esc(when(s.checked_at)):"Tools not loaded yet")+'</p>'+
   (s.tools.length||s.skipped.length?'<details><summary>Tools</summary>'+s.tools.map(t=>'<p><strong>'+esc(t.name)+'</strong> '+esc(t.description.slice(0,300))+'</p>').join("")+(s.skipped.length?'<p>Skipped: '+esc(s.skipped.join("; "))+'</p>':"")+'</details>':"")+
   '</div><div class="actions">'+button("Load tools","load-mcp","small",'data-id="'+s.id+'"')+button("Edit","edit-mcp","small",'data-id="'+s.id+'"')+'</div></div>').join(""):
  '<p class="hint">Connect tools from other systems that speak the Model Context Protocol. Nothing is available to an agent until you select it in the agent’s settings.</p>')+'</div>';
 }
 function mcpEditor(){
- const s=mcpServers.find(x=>x.id===editingMcp)||{name:"",enabled:true,header:"Authorization",has_token:false};
+ const s=mcpServers.find(x=>x.id===editingMcp)||{name:"",enabled:true,header:"Authorization",has_token:false,auth:"token",client_id:""}, personal=s.auth==="oauth";
  return '<main class="content form-width"><div class="space"><div><p class="eyebrow">MCP servers</p><h1>'+(s.id?"Edit MCP server":"Add an MCP server")+'</h1></div>'+button("Cancel","cancel-edit","small")+'</div>'+
  '<form id="mcp-form" class="panel"><div class="field"><label for="m-name">Name</label><input id="m-name" name="name" required minlength="2" maxlength="80" value="'+esc(s.name)+'" placeholder="Help desk"></div>'+
  '<div class="field"><label for="m-url">Server URL'+(s.id?" (saved — leave blank to keep)":"")+'</label><input id="m-url" name="url" type="url" autocomplete="off" maxlength="2000" '+(s.id?"":"required")+' placeholder="https://example.com/mcp"><p class="hint">Streamable HTTP servers only. Plain http works on your local network. A new address ends every grant of this server’s tools.</p></div>'+
- '<div class="field"><label for="m-token">Access token '+(s.has_token?"(saved — leave blank to keep)":"(optional)")+'</label><input id="m-token" name="token" type="password" autocomplete="new-password"></div>'+
+ '<div class="field"><label for="m-auth">Access</label><select id="m-auth" name="auth"><option value="token">One shared token, or none</option><option value="oauth" '+(personal?"selected":"")+'>Each person signs in (OAuth)</option></select>'+(s.id?'<p class="hint">Changing this ends every grant of this server’s tools until you select them again.</p>':"")+'</div>'+
+ '<div data-access="oauth" '+(personal?"":"hidden")+'><p class="hint">People connect their own account under Settings, and tools act with that person’s access. Most servers need MallardBot to be open at an https or localhost address.</p><details '+(s.client_id?"open":"")+'><summary>The server gave me a client ID</summary><div class="field"><label for="m-client">Client ID</label><input id="m-client" name="client_id" maxlength="2000" autocomplete="off" value="'+esc(s.client_id)+'"></div>'+
+ '<div class="field"><label for="m-secret">Client secret '+(s.has_client_secret?"(saved — leave blank to keep)":"(if any)")+'</label><input id="m-secret" name="client_secret" type="password" autocomplete="new-password"></div><p class="hint">Return address to register there: '+esc(location.origin)+'/oauth/mcp/callback</p></details></div>'+
+ '<div data-access="token" '+(personal?"hidden":"")+'><div class="field"><label for="m-token">Access token '+(s.has_token?"(saved — leave blank to keep)":"(optional)")+'</label><input id="m-token" name="token" type="password" autocomplete="new-password"></div>'+
  '<div class="field"><label for="m-header">Send the token in this header</label><input id="m-header" name="header" required maxlength="64" value="'+esc(s.header)+'"><p class="hint">Authorization adds “Bearer” for you. Everyone who chats with a granted agent uses this one token, so give it only the access they should share.</p></div>'+
- (s.has_token?'<label class="checklabel"><input type="checkbox" name="clear_token"> Remove the saved token</label>':"")+
+ (s.has_token?'<label class="checklabel"><input type="checkbox" name="clear_token"> Remove the saved token</label>':"")+'</div>'+
  '<label class="checklabel"><input type="checkbox" name="enabled" '+(s.enabled?"checked":"")+'> Active</label>'+
  '<div class="actions"><button class="button primary" type="submit">Save and load tools</button>'+(s.id?button("Delete","delete-mcp","danger",'type="button" data-id="'+s.id+'"'):"")+'</div></form></main>';
 }
+async function signIn(id){location.href=(await api("/api/accounts/mcp/"+id+"/sign-in",{method:"POST"})).url;}
+function accountsPanel(){
+ const row=(title,detail,actions)=>'<div class="listrow"><div><strong>'+esc(title)+'</strong><p>'+esc(detail)+'</p></div><div class="actions">'+actions+'</div></div>';
+ return '<div class="panel section" id="accounts"><h3>Your connected accounts</h3><p class="hint">Only your own conversations use these.</p>'+
+ accounts.mcp.map(a=>row(a.name,a.connected?"Signed in · "+a.host:a.error?a.error+" Sign in again.":"Not signed in · "+a.host,button(a.connected?"Sign in again":"Sign in","mcp-sign-in","small"+(a.connected?"":" primary"),'data-id="'+a.id+'"')+(a.connected||a.error?button("Sign out","mcp-sign-out","small",'data-id="'+a.id+'"'):""))).join("")+
+ accounts.bots.map(b=>row(b.name,(KIND[b.kind]||b.kind)+(b.username?" · @"+b.username:"")+(b.linked?" · "+b.linked:" · Not connected"),button(b.linked?"Reconnect":"Connect","link-bot","small"+(b.linked?"":" primary"),'data-id="'+b.id+'"')+(b.linked?button("Disconnect","unlink-bot","small",'data-id="'+b.id+'"'):""))+
+  (linkCode?.id===b.id?'<div class="link-code">'+(linkCode.url?'<p><a class="button primary" href="'+esc(linkCode.url)+'" target="_blank" rel="noopener">Open Telegram and press Start</a></p>':"")+copyBox((linkCode.url?"Or send":"Send")+" this to the bot as a direct message within 15 minutes",linkCode.message)+'</div>':"")).join("")+
+ (accounts.github?row("GitHub","Connected as "+accounts.github.login,button("Disconnect","github-out","small")):
+  '<form id="github-form"><div class="field"><label for="g-token">GitHub token, for private repositories</label><div class="inline"><input id="g-token" name="token" type="password" required maxlength="300" autocomplete="off" placeholder="github_pat_…"><button class="button small" type="submit">Connect</button></div>'+
+  '<p class="hint"><a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Create a fine-grained token</a> for the repositories you want, with read-only Contents access. MallardBot never pushes to GitHub.</p></div></form>')+'</div>';
+}
+function botsPanel(){
+ return '<div class="panel section"><div class="space"><h3>Chat bots</h3>'+button("＋ Add bot","create-bot","small",state.agents.length?"":"disabled")+'</div>'+
+ (bots.length?bots.map(b=>'<div class="listrow"><div><strong>'+esc(b.name)+'</strong><p>'+esc(KIND[b.kind]||b.kind)+(b.username?" · @"+esc(b.username):"")+' · '+esc((state.agents.find(a=>a.id===b.agent_id)||{}).name||"Agent")+' · '+esc(!b.enabled?"Off":b.status==="connected"?"Connected":b.error||"Connecting…")+
+  (b.invite?' · <a href="'+esc(b.invite)+'" target="_blank" rel="noopener">Add it to a server</a>':"")+'</p></div><div class="actions">'+button("Edit","edit-bot","small",'data-id="'+b.id+'"')+'</div></div>').join(""):
+ '<p class="hint">Talk to an agent from Telegram or Discord. Works on a home network: no public address is needed.</p>')+'</div>';
+}
+function botEditor(){
+ const b=bots.find(x=>x.id===editingBot)||{name:"",kind:"telegram",enabled:true};
+ return '<main class="content form-width"><div class="space"><div><p class="eyebrow">Chat bots</p><h1>'+(b.id?"Edit bot":"Add a bot")+'</h1></div>'+button("Cancel","cancel-edit","small")+'</div>'+
+ '<form id="bot-form" class="panel"><div class="field"><label for="b-name">Name</label><input id="b-name" name="name" required minlength="2" maxlength="80" value="'+esc(b.name)+'" placeholder="Flock on Telegram"></div>'+
+ '<div class="field"><label for="b-kind">Type</label><select id="b-kind" name="kind" '+(b.id?"disabled":"")+'><option value="telegram">Telegram</option><option value="discord" '+(b.kind==="discord"?"selected":"")+'>Discord</option></select></div>'+
+ '<div class="field"><label for="b-agent">Agent</label><select id="b-agent" name="agent_id">'+state.agents.filter(a=>a.enabled||a.id===b.agent_id).map(a=>'<option value="'+a.id+'" '+(a.id===b.agent_id?"selected":"")+'>'+esc(a.name)+'</option>').join("")+'</select></div>'+
+ '<div class="field"><label for="b-token">Bot token'+(b.id?" (saved — leave blank to keep)":"")+'</label><input id="b-token" name="token" type="password" autocomplete="new-password" maxlength="300" '+(b.id?"":"required")+'>'+
+ '<p class="hint" data-bot="telegram" '+(b.kind==="telegram"?"":"hidden")+'>In Telegram, message <a href="https://t.me/BotFather" target="_blank" rel="noopener">@BotFather</a>, send /newbot, and paste the token it gives you.</p>'+
+ '<p class="hint" data-bot="discord" '+(b.kind==="discord"?"":"hidden")+'>In the <a href="https://discord.com/developers/applications" target="_blank" rel="noopener">Developer Portal</a>, create an application, open Bot, and reset its token. After saving, add it to a server you share, then message it directly.</p></div>'+
+ '<p class="hint">Messages pass through that service. The bot answers only people who connect their own MallardBot account, in direct messages.</p>'+
+ '<label class="checklabel"><input type="checkbox" name="enabled" '+(b.enabled?"checked":"")+'> Active</label>'+
+ '<div class="actions"><button class="button primary" type="submit">Save bot</button>'+(b.id?button("Delete","delete-bot","danger",'type="button" data-id="'+b.id+'"'):"")+'</div></form></main>';
+}
+async function loadBots(){[accounts,bots]=await Promise.all([api("/api/accounts"),admin()?api("/api/bots"):[]]);if(screen==="settings"&&editingBot===null&&editingMcp===null&&editingConnector===null&&!$("main form :focus"))render();}
 async function loadMcp(id){
  try{
   const d=await api("/api/mcp-servers/"+id+"/refresh",{method:"POST"});await refresh();
@@ -297,7 +351,7 @@ function connectorEditor(){
  const field=(label,name,value,extra="")=>'<div class="field"><label for="c-'+name+'">'+label+'</label><input id="c-'+name+'" name="'+name+'" value="'+esc(value)+'" '+extra+'></div>';
  return '<main class="content form-width"><div class="space"><div><p class="eyebrow">Connectors</p><h1>'+(c.id?"Edit connector":"Add a connector")+'</h1></div>'+button("Cancel","cancel-edit","small")+'</div>'+
  '<form id="connector-form" class="panel">'+field("Name","name",c.name,'required minlength="2" maxlength="80" placeholder="Team channel"')+
- '<div class="field"><label for="c-kind">Type</label><select id="c-kind" name="kind" '+(c.id?"disabled":"")+'>'+Object.entries(KIND).map(([k,l])=>'<option value="'+k+'" '+(k===c.kind?"selected":"")+'>'+l+'</option>').join("")+'</select></div>'+
+ '<div class="field"><label for="c-kind">Type</label><select id="c-kind" name="kind" '+(c.id?"disabled":"")+'>'+Object.entries(KIND).filter(([k])=>k!=="telegram").map(([k,l])=>'<option value="'+k+'" '+(k===c.kind?"selected":"")+'>'+l+'</option>').join("")+'</select></div>'+
  '<div data-connector="web" '+(mail?"hidden":"")+'>'+field("Webhook URL"+(c.id?" (saved — leave blank to keep)":""),"url","",'type="url" autocomplete="off" placeholder="https://…"')+
  '<div data-connector="webhook" '+(c.kind==="webhook"?"":"hidden")+'>'+field("Signing secret "+(g.signed?"(saved — leave blank to keep)":"(optional)"),"signing_secret","",'type="password" autocomplete="off"')+'</div></div>'+
  '<div data-connector="email" '+(mail?"":"hidden")+'>'+field("Mail server","host",mail?g.host:"",'placeholder="smtp.example.com"')+field("Port","port",g.port||587,'type="number" min="1" max="65535"')+
@@ -311,11 +365,12 @@ function connectorEditor(){
 function settingsScreen(){
  if(editingConnector!==null)return connectorEditor();
  if(editingMcp!==null)return mcpEditor();
+ if(editingBot!==null)return botEditor();
  return '<main class="content form-width"><p class="eyebrow">Settings</p><h1>'+(admin()?"Make the workspace yours.":"Your account.")+'</h1>'+
  (admin()?'<form id="settings-form" class="panel section"><h3>Appearance</h3><div class="field"><label>Workspace name</label><input name="site_name" value="'+brand()+'" required></div>'+
  '<div class="field"><label>Accent color</label><input type="color" name="accent_color" value="'+esc(state.branding.accent_color)+'" style="height:45px;padding:5px;max-width:130px"></div>'+
  '<button class="button primary" type="submit">Save settings</button></form>':"")+
- (admin()?connectorsPanel()+mcpPanel():"")+
+ accountsPanel()+(admin()?connectorsPanel()+mcpPanel()+botsPanel():"")+
  '<div class="panel section"><h3>Your notifications</h3><div class="field"><label for="notify-connector">Also send them to</label><select id="notify-connector"><option value="">Nowhere else</option>'+
  connectors.filter(c=>c.enabled).map(c=>'<option value="'+c.id+'" '+(c.id===state.notify_connector_id?"selected":"")+'>'+esc(c.name)+' ('+KIND[c.kind]+')</option>').join("")+'</select><p class="hint">Others who can see that destination will see the names of your schedules.</p></div></div>'+
  '<div class="panel section"><h3>Change your password</h3><form id="password-form"><div class="field"><label>Current password</label><input type="password" name="old_password" required></div>'+
@@ -376,7 +431,7 @@ async function startAgent(id){
 }
 document.addEventListener("click",async event=>{
  const screenEl=event.target.closest("[data-screen]");
- if(screenEl){screen=screenEl.dataset.screen;memoryEdit=null;health=null;editingMcp=null;editId=null;editingProvider=null;editingSchedule=null;editingConnector=null;if(screen==="notifications"){try{inbox=await api("/api/notifications")}catch(e){toast(e.message,true)}}if(screen==="schedules"){render();loadSchedules().catch(e=>toast(e.message,true));return;}if(screen==="chat"){chatData=null;chatId=null;}if(screen==="files"){try{files=await api("/api/files")}catch(e){toast(e.message,true)}}if(screen==="settings"&&admin()){try{audits=await api("/api/audit")}catch(e){toast(e.message,true)}}render();return;}
+ if(screenEl){screen=screenEl.dataset.screen;memoryEdit=null;health=null;editingMcp=null;editingBot=null;editingTrigger=null;linkCode=null;editId=null;editingProvider=null;editingSchedule=null;editingConnector=null;if(screen==="notifications"){try{inbox=await api("/api/notifications")}catch(e){toast(e.message,true)}}if(screen==="schedules"){render();loadSchedules().catch(e=>toast(e.message,true));return;}if(screen==="chat"){chatData=null;chatId=null;}if(screen==="files"){try{files=await api("/api/files")}catch(e){toast(e.message,true)}}if(screen==="settings"&&admin()){try{audits=await api("/api/audit")}catch(e){toast(e.message,true)}}render();if(screen==="settings")loadBots().catch(()=>{});return;}
  const chatEl=event.target.closest("[data-chat]");
  if(chatEl){try{await enterChat(Number(chatEl.dataset.chat))}catch(e){toast(e.message,true)}return;}
  const btn=event.target.closest("[data-action]");
@@ -384,7 +439,7 @@ document.addEventListener("click",async event=>{
  const action=btn.dataset.action,id=Number(btn.dataset.id);
  try{
    switch(action){
-   case "logout":memoryEdit=null;health=null;editingMcp=null;await api("/api/logout",{method:"POST"});chatData=null;screen="home";await refresh();break;
+   case "logout":memoryEdit=null;health=null;editingMcp=null;editingBot=null;editingTrigger=null;linkCode=null;await api("/api/logout",{method:"POST"});chatData=null;screen="home";await refresh();break;
    case "new-chat":screen="chat";chatData=null;chatId=null;render();break;
    case "cancel-run":btn.disabled=true;await api("/api/chats/"+chatId+"/cancel",{method:"POST"});if(!live.has(chatId))await reloadChat(chatId);break;
    case "retry":await streamRun(chatId,"retry");break;
@@ -402,13 +457,26 @@ document.addEventListener("click",async event=>{
    case "edit-agent":screen="agents";editId=id;discovered=[];render();break;
    case "add-provider":editingProvider=0;render();break;
    case "edit-provider":editingProvider=id;render();break;
-   case "cancel-edit":editingMcp=null;editingConnector=null;editingSchedule=null;editId=null;editingProvider=null;render();break;
+   case "cancel-edit":editingMcp=null;editingBot=null;editingTrigger=null;editingConnector=null;editingSchedule=null;editId=null;editingProvider=null;render();break;
    case "read-all":await api("/api/notifications/read",{method:"POST",body:"{}"});inbox=await api("/api/notifications");render();break;
    case "open-notification":{const n=inbox.items.find(x=>x.id===id);await api("/api/notifications/read",{method:"POST",body:JSON.stringify({ids:[id]})});inbox=await api("/api/notifications");await enterChat(n.chat_id);break;}
    case "create-connector":editingConnector=0;render();break;
    case "edit-connector":editingConnector=id;render();break;
    case "test-connector":btn.disabled=true;try{await api("/api/connectors/"+id+"/test",{method:"POST"});toast("Test message sent");}finally{btn.disabled=false;}break;
    case "delete-connector":if(confirm("Delete this connector? Notifications sent through it will stop.")){await api("/api/connectors/"+id,{method:"DELETE"});editingConnector=null;await refresh();}break;
+   case "copy":{const box=btn.previousElementSibling;box.select();try{await navigator.clipboard.writeText(box.value);}catch{document.execCommand("copy");}box.blur();toast("Copied");break;}
+   case "mcp-sign-in":btn.disabled=true;try{await signIn(id);}finally{btn.disabled=false;}break;
+   case "mcp-sign-out":if(confirm("Sign out? Agents can no longer act for you there.")){await api("/api/accounts/mcp/"+id,{method:"DELETE"});await loadBots();toast("Signed out");}break;
+   case "github-out":if(confirm("Disconnect GitHub? Cloned repositories stay in your workspace.")){await api("/api/accounts/github",{method:"DELETE"});await loadBots();toast("GitHub disconnected");}break;
+   case "link-bot":linkCode={id,...await api("/api/accounts/bots/"+id+"/link",{method:"POST"})};render();$(".link-code")?.scrollIntoView({block:"nearest"});break;
+   case "unlink-bot":if(confirm("Disconnect this chat account? The bot stops answering you there.")){await api("/api/accounts/bots/"+id,{method:"DELETE"});linkCode=null;await loadBots();}break;
+   case "create-bot":editingBot=0;render();break;
+   case "edit-bot":editingBot=id;render();break;
+   case "delete-bot":if(confirm("Delete this bot? Everyone connected to it is disconnected.")){await api("/api/bots/"+id,{method:"DELETE"});editingBot=null;await refresh();}break;
+   case "create-trigger":editingTrigger=0;render();break;
+   case "edit-trigger":editingTrigger=id;render();break;
+   case "renew-trigger":if(confirm("Replace the address? The old one stops working at once.")){await api("/api/triggers/"+id+"/new-address",{method:"POST"});editingTrigger=null;await loadSchedules();toast("New address ready");}break;
+   case "delete-trigger":if(confirm("Delete this trigger and its history? Conversations you replied in are kept.")){await api("/api/triggers/"+id,{method:"DELETE"});editingTrigger=null;await loadSchedules();}break;
    case "create-schedule":editingSchedule=0;render();break;
    case "edit-schedule":editingSchedule=id;render();break;
    case "run-schedule":await api("/api/schedules/"+id+"/run",{method:"POST"});toast("Run queued");await loadSchedules();break;
@@ -454,7 +522,16 @@ document.addEventListener("submit",async event=>{
    finally{run.running=false;if(health===run&&screen==="models")render();}
   }else if(form.id==="mcp-form"){
    const s=await api(editingMcp?"/api/mcp-servers/"+editingMcp:"/api/mcp-servers",{method:editingMcp?"PUT":"POST",body:JSON.stringify({...body,clear_token:!!form.elements.clear_token?.checked,enabled:form.elements.enabled.checked})});
-   editingMcp=null;await refresh();toast("MCP server saved");if(s.enabled)await loadMcp(s.id);
+   editingMcp=null;await refresh();toast("MCP server saved");
+   if(s.enabled){if(s.auth==="oauth"&&!accounts.mcp.find(a=>a.id===s.id)?.connected)await signIn(s.id);else await loadMcp(s.id);}
+  }else if(form.id==="github-form"){
+   const d=await api("/api/accounts/github",{method:"PUT",body:JSON.stringify(body)});await loadBots();render();toast("GitHub connected as "+d.login);
+  }else if(form.id==="bot-form"){
+   await api(editingBot?"/api/bots/"+editingBot:"/api/bots",{method:editingBot?"PUT":"POST",body:JSON.stringify({...body,kind:form.elements.kind.value,agent_id:Number(body.agent_id),enabled:form.elements.enabled.checked})});
+   editingBot=null;await refresh();toast("Bot saved");for(const wait of [2000,6000])setTimeout(()=>loadBots().catch(()=>{}),wait);
+  }else if(form.id==="trigger-form"){
+   await api(editingTrigger?"/api/triggers/"+editingTrigger:"/api/triggers",{method:editingTrigger?"PUT":"POST",body:JSON.stringify({...body,agent_id:Number(body.agent_id),clear_signing:!!form.elements.clear_signing?.checked,enabled:form.elements.enabled.checked})});
+   editingTrigger=null;await loadSchedules();toast("Trigger saved");
   }else if(form.id==="connector-form"){
    const payload={...body,kind:form.elements.kind.value,port:Number(body.port)||587,to_addrs:body.to_addrs.split(",").map(x=>x.trim()).filter(Boolean),enabled:form.elements.enabled.checked};
    await api(editingConnector?"/api/connectors/"+editingConnector:"/api/connectors",{method:editingConnector?"PUT":"POST",body:JSON.stringify(payload)});
@@ -488,6 +565,8 @@ document.addEventListener("change",async event=>{
  const el=event.target;
  try{
   if(el.id==="c-kind"){const show={web:el.value!=="email",webhook:el.value==="webhook",email:el.value==="email"};document.querySelectorAll("[data-connector]").forEach(x=>x.hidden=!show[x.dataset.connector]);}
+  if(el.id==="m-auth")document.querySelectorAll("[data-access]").forEach(x=>x.hidden=x.dataset.access!==el.value);
+  if(el.id==="b-kind")document.querySelectorAll("[data-bot]").forEach(x=>x.hidden=x.dataset.bot!==el.value);
   if(el.id==="notify-connector"){const v=el.value?Number(el.value):null;await api("/api/profile/notifications",{method:"PUT",body:JSON.stringify({connector_id:v})});state.notify_connector_id=v;toast("Notifications updated");}
   if(el.id==="s-kind")document.querySelectorAll("[data-kind]").forEach(x=>x.hidden=x.dataset.kind!==el.value);
   if(el.id==="chat-picker"&&el.value)await enterChat(Number(el.value));
@@ -510,4 +589,16 @@ document.addEventListener("keydown",event=>{
 // Links in notifications open their conversation.
 async function openLink(){const m=location.hash.match(/^#chat-(\d+)$/);if(m&&state.user){history.replaceState(null,"","/");await enterChat(Number(m[1])).catch(e=>toast(e.message,true));}}
 window.addEventListener("hashchange",openLink);
-refresh().then(openLink).catch(e=>{toast(e.message,true);$("#root").innerHTML='<main class="loading">Unable to open workspace. Reload to retry.</main>'});
+// Back from an MCP sign-in server. The code leaves the address bar before anything else happens.
+const answer=location.pathname==="/oauth/mcp/callback"?Object.fromEntries(new URLSearchParams(location.search)):null;
+if(answer)history.replaceState(null,"","/");
+async function finishSignIn(){
+ if(!answer||!state.user)return;
+ screen="settings";
+ try{
+  const d=await api("/api/accounts/mcp/finish",{method:"POST",body:JSON.stringify({state:answer.state||"",code:answer.code||"",iss:answer.iss||"",error:answer.error||""})});
+  await refresh();toast("Signed in to "+d.name);
+  if(admin()&&!mcpServers.find(s=>s.id===d.id)?.tools.length)await loadMcp(d.id);
+ }catch(e){render();toast(e.message,true);}
+}
+refresh().then(openLink).then(finishSignIn).catch(e=>{toast(e.message,true);$("#root").innerHTML='<main class="loading">Unable to open workspace. Reload to retry.</main>'});

@@ -1,0 +1,39 @@
+# Runs the readiness test, chat and an approved MCP call with a real model, on the free runner.
+name: Real model
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Ollama model with tool support
+        default: qwen3:1.7b
+  pull_request:
+    paths: [app/runner.py, app/providers.py, app/mcp.py, .github/workflows/real-model.yml]
+permissions:
+  contents: read
+concurrency:
+  group: real-model-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  ollama:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      ollama:
+        image: ollama/ollama:latest
+        ports: ["11434:11434"]
+    env:
+      MODEL: ${{ inputs.model || 'qwen3:1.7b' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+      - run: python -m playwright install --with-deps chromium
+      - run: curl -sf --retry 10 --retry-all-errors http://127.0.0.1:11434/api/pull -d "{\"model\":\"$MODEL\",\"stream\":false}"
+      - run: python scripts/browser_smoke.py
+        env:
+          MALLARDBOT_E2E_URL: http://127.0.0.1:11434/v1
+          MALLARDBOT_E2E_MODEL: ${{ env.MODEL }}
+          MALLARDBOT_MODEL_TIMEOUT: "900"
