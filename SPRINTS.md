@@ -28,10 +28,10 @@ Acceptance: time-triggered actions are persisted, can be disabled and resume cor
 - [x] Scheduler, idempotent queue, retry and status dashboard
 - [x] Notify users of failed runs and pending approvals
 - [x] Structured multi-agent handoffs
-- [ ] Telegram/Discord via official APIs, gated by credentials and policies
+- [x] Telegram/Discord via official APIs, gated by credentials and policies (tested with local stand-ins, not the live services)
 - [x] Outbound email, webhook, Slack and Discord connectors (tested with local servers, not the live services)
 - [x] MCP tool connections (Streamable HTTP), tested against the official SDK server
-- [ ] Inbound integrations: webhook triggers and chat bots
+- [x] Inbound integrations: webhook triggers and chat bots
 
 ## Sprint 3 — Commercial pilot
 Acceptance: SMB can install, create users, connect private models, and complete a representative workflow without developer help.
@@ -59,7 +59,8 @@ Acceptance: a tool-enabled agent can actually clone a public GitHub repository a
 - [x] Typed clone and removal tools, no raw shell or host mounts.
 - [x] Workspace quotas, staged checkout, URL allowlist, approval and isolation tests.
 - [x] Preserve repository metadata in backups.
-- [ ] Private repository authentication, branch/status/diff tools and isolated command execution.
+- [x] Private repository authentication with a personal token; branch, status and diff tools.
+- [ ] Commits and pull requests with approval; isolated command execution.
 
 ### Conversation approvals and action transparency
 - [x] Allow once or grant workspace clone/write actions for the current chat; revoke and audit.
@@ -74,4 +75,11 @@ Acceptance: a tool-enabled agent can actually clone a public GitHub repository a
 - [x] Retry notices, separate timeout and connection messages, no automatic repeat after a timeout.
 - [x] Agents propose memory with approval; explicit delete and edit-conflict protection.
 - [ ] Repeat the readiness test with a real model (none was reachable during this increment; the last live check was qwen3:4b with the Git tools).
-- [ ] MCP OAuth sign-in and per-user tokens.
+- [x] MCP OAuth sign-in and per-user tokens (tested against the official SDK server).
+
+### Accounts, inbound and recovery increment (v0.6.0)
+- [x] Personal MCP sign-in: discovery, PKCE, registration, refresh, scope requests, sign-out.
+- [x] Persistent inbound queue shared by webhook triggers and bots; signatures, repeats, limits.
+- [x] Account linking by one-time code; approvals stay in the browser.
+- [x] `python -m app.recover` and a hint on the sign-in page.
+- [ ] Try the bots with real Telegram and Discord accounts, and sign-in with a hosted MCP server.

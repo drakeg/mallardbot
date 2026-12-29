@@ -67,8 +67,9 @@ def valid_member(name):
     return visible_path(parts[2:])
 
 def row_secrets(table, row):
-    column = {"providers": "encrypted_key", "connectors": "encrypted_secret", "mcp_servers": "encrypted_secret"}.get(table)
-    return [(f"{table[:-1]} '{row['name']}'", row[column])] if column and row[column] else []
+    column = {"providers": "encrypted_key", "connectors": "encrypted_secret", "mcp_servers": "encrypted_secret",
+        "triggers": "encrypted_secret", "bots": "encrypted_secret", "mcp_accounts": "encrypted_secret", "git_accounts": "encrypted_secret"}.get(table)
+    return [(f"{table[:-1]} '{row.get('name') or row.get('login') or row.get('user_id')}'", row[column])] if column and row[column] else []
 
 def check_secrets(key, secrets):
     for name, value in secrets:

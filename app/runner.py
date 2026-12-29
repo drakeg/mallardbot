@@ -10,7 +10,7 @@ import re
 import httpx
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
-from . import connectors, mcp
+from . import connectors, mcp, oauth
 from .db import SessionLocal, LOCK_BOOTSTRAP, exclusive, Agent, AgentMemory, AgentHandoff, AgentTool, Audit, Chat, Message, Provider, Run, ToolCall, User
 from .security import decrypt
 from .tools import HAND_OFF, MAX_RESULT_CHARS, REGISTRY, REMEMBER, ToolError, WORKSPACE_AUTO_TOOLS
@@ -404,6 +404,8 @@ def _save_step(handle, calls):
                 call.status, call.result = "error", f"Choose one of: {', '.join(choices)}"
             elif tool is HAND_OFF and len(calls) > 1:
                 call.status, call.result = "error", "Call hand_off by itself, after other tools have finished."
+            elif isinstance(tool, mcp.McpTool) and oauth.uses_oauth(tool.server) and not oauth.connected(db, tool.server, handle.user_id):
+                call.label, call.status, call.result = tool.label, "error", oauth.sign_in_message(tool.server)  # Asking for approval first would be pointless.
             else:
                 call.label, call.binding = (tool.label, tool.binding) if isinstance(tool, mcp.McpTool) else ("", "")
                 call.scope_approved = tool.needs_approval and tool.name in scoped_tools(chat)

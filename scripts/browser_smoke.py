@@ -12,6 +12,8 @@ sys.path.insert(0, str(ROOT / "tests"))
 from fake_model import serve
 from receivers import webhook
 from fake_mcp import serve_mcp
+from fake_oauth import serve_oauth
+from fake_chat import TELEGRAM_TOKEN, serve_chat
 PORT = 18098
 URL = f"http://127.0.0.1:{PORT}"
 REAL = os.getenv("MALLARDBOT_E2E_URL")
@@ -19,7 +21,7 @@ SHOTS = os.getenv("MALLARDBOT_E2E_SHOTS")
 
 def ok(text): print("PASS", text, flush=True)
 
-def scenario(page, base_url, model):
+def scenario(page, base_url, model, chat):
     def nav(name): page.locator(f'.rail button[data-screen="{name}"]').click()
     def shot(name):
         if SHOTS: page.screenshot(path=f"{SHOTS}/{name}.png")
@@ -119,7 +121,7 @@ def scenario(page, base_url, model):
         ok("approval survives reload; approve and deny")
         send('TOOL git_clone {"url":"https://github.com/octocat/Hello-World"}')
         expect(page.locator(".tool-card.pending", has_text="Clone GitHub repositories")).to_be_visible()
-        expect(page.get_by_text("Downloads a public repository", exact=False)).to_be_visible()
+        expect(page.get_by_text("Downloads a repository", exact=False)).to_be_visible()
         page.locator(".tool-card.pending button[data-action=deny-call]").click()
         expect(page.locator(".tool-card.denied", has_text="Clone GitHub repositories")).to_be_visible()
         ok("Git clone tool is visible and approval-gated")
@@ -231,6 +233,50 @@ def scenario(page, base_url, model):
         page.once("dialog", lambda x: x.accept()); page.locator('button[data-action="delete-memory"]').click()
         expect(page.get_by_text("Memory deleted")).to_be_visible(); expect(page.locator(".tile", has_text="QA Assistant")).not_to_contain_text("Memory saved")
         ok("agent proposes memory; user approves, edits and deletes it")
+        # localhost and 127.0.0.1 are different sites, so coming back from the sign-in server is a real cross-site return.
+        page.goto(f"http://localhost:{PORT}"); page.get_by_text("Forgot your password?").click(); expect(page.get_by_text("app.recover")).to_be_visible(); shot("forgot-password")
+        page.locator("#username").fill("browserowner"); page.locator("#password").fill(password); page.locator("#auth-form button").click()
+        expect(page.get_by_text("Welcome to MallardBot")).to_be_visible(); desk = serve_oauth(login="browser-login")
+        nav("settings"); page.locator('button[data-action="create-mcp"]').click(); page.locator("#m-name").fill("Personal desk"); page.locator("#m-url").fill(desk.url)
+        page.locator("#m-auth").select_option("oauth"); expect(page.locator("#m-token")).to_be_hidden(); shot("mcp-oauth-editor")
+        page.locator('#mcp-form button[type="submit"]').click()
+        expect(page.locator("#accounts .listrow", has_text="Personal desk")).to_contain_text("Signed in", timeout=20000); assert page.url == f"http://localhost:{PORT}/"
+        expect(page.get_by_text("2 tools loaded.")).to_be_visible(); assert set(desk.logins) == {"browser-login"}
+        edit_agent(); page.locator('fieldset', has_text="Personal desk").locator('[data-tool-name="tickets.find"]').check(); page.locator('#agent-form button[type="submit"]').click()
+        page.locator(".tile", has_text="QA Assistant").locator('button[data-action="start-agent"]').click()
+        send(f'TOOL {name.replace("mcp1_", "mcp2_")} {{"query":"my boats"}}'); page.locator('button[data-action="approve-call"]').click(); expect(last).to_contain_text("Found 2 for my boats")
+        nav("settings"); page.once("dialog", lambda x: x.accept()); page.locator('button[data-action="mcp-sign-out"]').click()
+        expect(page.locator("#accounts .listrow", has_text="Personal desk")).to_contain_text("Not signed in"); assert not desk.access
+        ok("personal MCP sign-in across sites, tool call with that access, sign out")
+        page.locator('button[data-action="create-bot"]').click(); page.locator("#b-name").fill("Flock on Telegram"); page.locator("#b-kind").select_option("discord")
+        expect(page.get_by_text("Developer Portal")).to_be_visible(); page.locator("#b-kind").select_option("telegram"); page.locator("#b-token").fill(TELEGRAM_TOKEN); shot("bot-editor")
+        page.locator('#bot-form button[type="submit"]').click(); expect(page.locator(".listrow", has_text="@duck_test_bot").last).to_contain_text("· Connected", timeout=15000)
+        page.locator('button[data-action="link-bot"]').click(); expect(page.get_by_text("Open Telegram and press Start")).to_be_visible(); shot("accounts")
+        chat.telegram(page.locator(".link-code input").input_value(), 4321); expect(page.locator("#accounts")).to_contain_text("Not connected"); time.sleep(1.5)
+        nav("home"); nav("settings"); expect(page.locator("#accounts")).to_contain_text("tg4321"); chat.telegram("Hello from the lake", 4321)
+        for _ in range(100):
+            if any("Confirmed" in m["text"] for _, m in chat.sent): break
+            time.sleep(.1)
+        else: raise AssertionError(chat.sent)
+        page.reload(); expect(page.locator(".chat-link", has_text="Hello from the lake")).to_be_visible(); ok("Telegram bot, linking, and an answer in the chat")
+        nav("schedules"); page.locator('button[data-action="create-trigger"]').click(); page.locator("#t-name").fill("New issue"); page.locator("#t-prompt").fill("Summarize this issue"); shot("trigger-editor")
+        page.locator('#trigger-form button[type="submit"]').click(); address = page.locator("[data-trigger] input").input_value()
+        page.locator('[data-trigger] button[data-action="copy"]').click(); expect(page.get_by_text("Copied")).to_be_visible()
+        urllib.request.urlopen(urllib.request.Request(address, b'{"title":"Leak"}'), timeout=10)
+        expect(page.locator("[data-trigger] .pill", has_text="Done")).to_be_visible(timeout=20000); shot("triggers")
+        page.locator('[data-trigger] button[data-action="open-chat"]').click(); expect(page.locator(".message.user .body")).to_contain_text("Leak"); ok("webhook trigger, copied address, run and its conversation")
+    if REAL:
+        remote = serve_mcp()
+        nav("settings"); page.locator('button[data-action="create-mcp"]').click(); page.locator("#m-name").fill("Help desk"); page.locator("#m-url").fill(remote.url)
+        page.locator('#mcp-form button[type="submit"]').click(); expect(page.get_by_text("2 tools loaded.")).to_be_visible()
+        nav("agents"); page.locator('button[data-action="edit-agent"]').first.click(); page.locator('[data-tool-name="tickets.find"]').check(); page.locator('#agent-form button[type="submit"]').click()
+        page.locator('button[data-action="start-agent"]').first.click()
+        send('Call the ticket search tool now with query "late boats". Then tell me how many were found.')
+        card = page.locator(".tool-card.pending", has_text="Help desk › tickets.find"); expect(card).to_be_visible(timeout=300000); print("  ", card.inner_text().replace("\n", " | "))
+        assert not remote.called; card.locator('button[data-action="approve-call"]').click()
+        expect(page.locator(".tool-card.done", has_text="Help desk › tickets.find")).to_contain_text("Found 2"); assert len(remote.called) == 1
+        expect(page.locator("#message-form textarea")).to_be_enabled(timeout=300000); print("   answer:", last.inner_text()); shot("real-mcp")
+        ok("real model called an MCP tool after approval and answered")
     nav("settings"); page.locator('[name="site_name"]').fill("Independent Workspace")
     page.locator('#settings-form button[type="submit"]').click()
     expect(page.locator(".brand").first).to_contain_text("Independent Workspace")
@@ -257,9 +303,10 @@ def scenario(page, base_url, model):
 
 def main():
     base_url, model = (REAL, os.getenv("MALLARDBOT_E2E_MODEL", "qwen3:4b")) if REAL else (serve().url, "fake-model")
+    chat = serve_chat()
     with tempfile.TemporaryDirectory(prefix="mallardbot-browser-") as data:
         proc = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(PORT), "--log-level", "warning"],
-            cwd=ROOT, env={**os.environ, "MALLARDBOT_DATA_DIR": data, "DATABASE_URL": ""})
+            cwd=ROOT, env={**os.environ, "MALLARDBOT_DATA_DIR": data, "DATABASE_URL": "", "MALLARDBOT_TELEGRAM_API": chat.url})
         try:
             for _ in range(100):
                 try: urllib.request.urlopen(URL + "/healthz", timeout=1); break
@@ -270,7 +317,7 @@ def main():
                 page = browser.new_page(viewport={"width": 1366, "height": 900})
                 errors = []
                 page.on("pageerror", lambda e: errors.append(str(e)))
-                scenario(page, base_url, model)
+                scenario(page, base_url, model, chat)
                 assert not errors, errors
                 ok("no uncaught JS errors. BROWSER_SMOKE_SUCCESS")
                 browser.close()

@@ -231,6 +231,84 @@ class AgentMcpTool(Base):
     tool: Mapped[str] = mapped_column(String(128), primary_key=True)
     fingerprint: Mapped[str] = mapped_column(String(64))
 
+class McpAccount(Base):
+    """One person's sign-in to an OAuth MCP server. identity ties it to the address it was made for."""
+    __tablename__ = "mcp_accounts"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    server_id: Mapped[int] = mapped_column(ForeignKey("mcp_servers.id", ondelete="CASCADE"), primary_key=True)
+    identity: Mapped[str] = mapped_column(String(32))
+    encrypted_secret: Mapped[str] = mapped_column(Text())
+    error: Mapped[str] = mapped_column(Text(), default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(), default=now)
+
+class GitAccount(Base):
+    """One person's GitHub token, used only for the Git tools in their own conversations."""
+    __tablename__ = "git_accounts"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    login: Mapped[str] = mapped_column(String(100))
+    encrypted_secret: Mapped[str] = mapped_column(Text())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(), default=now)
+
+class Trigger(Base):
+    """A webhook address that starts an agent. encrypted_secret holds the address token and signing secret."""
+    __tablename__ = "triggers"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agents.id"), index=True)
+    name: Mapped[str] = mapped_column(String(80))
+    prompt: Mapped[str] = mapped_column(Text())
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    encrypted_secret: Mapped[str] = mapped_column(Text())
+    enabled: Mapped[bool] = mapped_column(Boolean(), default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=now)
+
+class Bot(Base):
+    """A Telegram or Discord bot. status: empty (starting), connected, error."""
+    __tablename__ = "bots"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(80), unique=True)
+    kind: Mapped[str] = mapped_column(String(16))
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agents.id"), index=True)
+    encrypted_secret: Mapped[str] = mapped_column(Text())
+    enabled: Mapped[bool] = mapped_column(Boolean(), default=True)
+    username: Mapped[str] = mapped_column(String(100), default="")
+    status: Mapped[str] = mapped_column(String(16), default="")
+    error: Mapped[str] = mapped_column(Text(), default="")
+    cursor: Mapped[str] = mapped_column(String(40), default="")  # Telegram: the next update to ask for.
+
+class BotLink(Base):
+    """Connects one Telegram or Discord account to one MallardBot account. address is where replies go."""
+    __tablename__ = "bot_links"
+    __table_args__ = (UniqueConstraint("bot_id", "external_id", name="uq_bot_links_external"), UniqueConstraint("bot_id", "user_id", name="uq_bot_links_user"))
+    id: Mapped[int] = mapped_column(primary_key=True)
+    bot_id: Mapped[int] = mapped_column(ForeignKey("bots.id", ondelete="CASCADE"))
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    external_id: Mapped[str] = mapped_column(String(40))
+    address: Mapped[str] = mapped_column(String(40))
+    label: Mapped[str] = mapped_column(String(100), default="")
+    chat_id: Mapped[int | None] = mapped_column(ForeignKey("chats.id", ondelete="SET NULL"))
+
+class InboundEvent(Base):
+    """One webhook call or bot message. Status is as in ScheduleJob. reply: empty, pending, sent, failed (bots only)."""
+    __tablename__ = "inbound_events"
+    __table_args__ = (UniqueConstraint("trigger_id", "key", name="uq_inbound_trigger_key"), UniqueConstraint("link_id", "key", name="uq_inbound_link_key"))
+    id: Mapped[int] = mapped_column(primary_key=True)
+    trigger_id: Mapped[int | None] = mapped_column(ForeignKey("triggers.id", ondelete="CASCADE"))
+    link_id: Mapped[int | None] = mapped_column(ForeignKey("bot_links.id", ondelete="CASCADE"))
+    key: Mapped[str | None] = mapped_column(String(200))  # The sender's own id for this delivery, so a repeat is ignored.
+    content: Mapped[str] = mapped_column(Text())
+    status: Mapped[str] = mapped_column(String(16), default="queued", index=True)
+    attempts: Mapped[int] = mapped_column(Integer(), default=0)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(), default=now)
+    chat_id: Mapped[int | None] = mapped_column(ForeignKey("chats.id", ondelete="SET NULL"), index=True)
+    run_id: Mapped[int | None] = mapped_column(ForeignKey("runs.id", ondelete="SET NULL"))
+    error: Mapped[str] = mapped_column(Text(), default="")
+    answer: Mapped[str] = mapped_column(Text(), default="")
+    reply: Mapped[str] = mapped_column(String(16), default="", index=True)
+    reply_attempts: Mapped[int] = mapped_column(Integer(), default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=now)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime())
+
 class NotifyPref(Base):
     __tablename__ = "notify_prefs"
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)

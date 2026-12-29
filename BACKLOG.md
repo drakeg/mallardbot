@@ -13,15 +13,17 @@
 | Done | Agent memory | User-visible, editable and deletable memory per agent |
 | Done | Provider health tests | Detect schema quirks, model list fallback, retry and timeout UX |
 | Done | MCP tool connections | Admin grants, per-call approval, both protocol generations |
-| P1 | MCP sign-in | OAuth and per-user tokens, so calls use the person's own access |
+| Done | MCP sign-in | OAuth and per-user tokens, so calls use the person's own access |
+| P1 | Live service check | Telegram, Discord and one hosted OAuth MCP server used with real accounts |
 | Done | Mobile UX | Conversation picker, responsive settings and touch targets |
 | Done | Scheduling | Persistent queue, retries, crash recovery, run history |
 | Done | Schedule notifications | Tell the user when a run fails or needs approval |
-| P2 | Password recovery | Owner can reset an account from the server |
+| Done | Password recovery | Owner can reset an account from the server |
 | Done | Agent handoffs | Admin-chosen targets, provenance and audit |
 | P2 | Multi-agent channels | Shared work items across conversations |
 | Done | Outbound connectors | Webhook, Slack, Discord and email, with approval |
-| P2 | Inbound connectors | Telegram and Discord bots, webhook triggers |
+| Done | Inbound connectors | Telegram and Discord bots, webhook triggers |
+| P1 | Git commits | Commit and open a pull request, each with approval |
 | P2 | Distribution | Signed desktop wrapper and installable PWA |
 | P3 | SMB commercialization | Workflow-specific templates, customer interviews, pricing pilot |
 
@@ -31,7 +33,7 @@ Provider reliability increment: discovery diagnostics and model-list validation 
 
 - PostgreSQL future major upgrades: validate migration and rollback on a separate volume before changing the supported image major.
 
-- P0: Action-capable agents — public GitHub cloning and workspace inspection (current increment); next: GitHub authentication, branch/status/diff/commit workflows and isolated allowlisted command execution with explicit permission, time/resource limits and audit.
+- P0: Action-capable agents — public GitHub cloning and workspace inspection (current increment); GitHub tokens and branch/status/diff tools are done; next: commit and pull request workflows and isolated allowlisted command execution with explicit permission, time/resource limits and audit.
 - P1: General connector/MCP capabilities with per-agent grants, user approval, scoped credentials, and action results.
 
 - Done: Chat-scoped workspace approvals and detailed action previews. Next: finer per-repository permissions, progress streaming from long-running commands, and isolated command execution.
