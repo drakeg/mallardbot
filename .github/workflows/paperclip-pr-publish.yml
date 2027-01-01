@@ -1,0 +1,29 @@
+# Add as .github/workflows/paperclip-pr-publish.yml in each adopting repo.
+# All implementation and security gates live in central Mad Mallard standards.
+name: Paperclip agent PR publication
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Existing branch paperclip/<agent>/<task>"
+        type: string
+        required: true
+      expected_sha:
+        description: "Exact full 40-character branch-head commit"
+        type: string
+        required: true
+      issue:
+        description: "Open issue number in this repository"
+        type: string
+        required: true
+permissions:
+  contents: read
+  pull-requests: write
+  issues: read
+jobs:
+  publish:
+    uses: drakeg/madmallard-repository-standards/.github/workflows/paperclip-pr-publisher.yml@main
+    with:
+      branch: ${{ inputs.branch }}
+      expected_sha: ${{ inputs.expected_sha }}
+      issue: ${{ inputs.issue }}
