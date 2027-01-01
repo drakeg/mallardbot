@@ -4,6 +4,7 @@ const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt
 let state = {claimed:true, user:null, agents:[], chats:[], branding:{site_name:"MallardBot",accent_color:"#5bd5bd"}};
 let mcpServers=[], editingMcp=null, health=null, modelNote="", memoryEdit=null, tools=[], files=[], live=new Map(), pollTimer;
 let repos=[], workItems=[], workOpen=null, workEdit=false, restoreCheck=null, savedBackups=[];
+let commands=null, people=[];
 let accounts={mcp:[],github:null,bots:[]}, bots=[], editingBot=null, triggers=[], editingTrigger=null, linkCode=null;
 let providers=[], users=[], audits=[], screen="home", chatId=null, chatData=null, editId=null, editingProvider=null, schedules=[], connectors=[], editingConnector=null, inbox={unread:0,items:[]}, inboxTimer, editingSchedule=null, scheduleTimer, discovered=[], discoveredProvider=null, toastTimer;
 const admin = () => state.user && ["owner","admin"].includes(state.user.role);
@@ -83,18 +84,28 @@ async function loadWork(){workItems=await api("/api/work");if(screen==="work"&&!
 function workScreen(){
  if(workEdit)return workEditor();
  if(workOpen)return workView();
- return '<main class="content"><div class="space"><div><p class="eyebrow">Shared work</p><h1>One list for the whole flock.</h1><p class="lede">Work items carry over between your conversations and agents. Agents with the work item tools can read, add and update them. Only you can see yours.</p></div>'+button("＋ New item","create-work","primary")+'</div>'+
- (workItems.length?Object.entries(WORK).map(([s,label])=>{const items=workItems.filter(i=>i.status===s);return items.length?'<section class="section" data-work="'+s+'"><h2>'+label+' <span class="pill">'+items.length+'</span></h2><div class="panel">'+items.map(i=>'<div class="listrow"><div><strong>#'+i.id+' '+esc(i.title)+'</strong><p>'+esc(agentName(i.agent_id)?agentName(i.agent_id)+" · ":"")+'Changed '+esc(when(i.updated_at))+'</p></div><div class="actions">'+button("Open","open-work","small",'data-id="'+i.id+'"')+'</div></div>').join("")+'</div></section>':"";}).join(""):
+ return '<main class="content"><div class="space"><div><p class="eyebrow">Work</p><h1>One list for the whole flock.</h1><p class="lede">Work items carry over between your conversations and agents. Agents with the work item tools can read, add and update them. Only you can see yours, until you share one.</p></div>'+button("＋ New item","create-work","primary")+'</div>'+
+ (workItems.length?Object.entries(WORK).map(([s,label])=>{const items=workItems.filter(i=>i.status===s);return items.length?'<section class="section" data-work="'+s+'"><h2>'+label+' <span class="pill">'+items.length+'</span></h2><div class="panel">'+items.map(i=>'<div class="listrow"><div><strong>#'+i.id+' '+esc(i.title)+'</strong>'+(i.shared?' <span class="pill">'+(i.role==="owner"?"Shared":"From "+esc(i.owner))+'</span>':"")+'<p>'+esc(agentName(i.agent_id)?agentName(i.agent_id)+" · ":"")+'Changed '+esc(when(i.updated_at))+'</p></div><div class="actions">'+button("Open","open-work","small",'data-id="'+i.id+'"')+'</div></div>').join("")+'</div></section>':"";}).join(""):
  '<div class="empty"><div class="big">☑</div><h2>Nothing on the list</h2><p class="lede">Add a task here, or ask an agent to add one.</p></div>')+'</main>';
 }
 const agentName = id => state.agents.find(a=>a.id===id)?.name||"";
 function workView(){
- const i=workOpen;
- return '<main class="content form-width"><div class="space"><div><p class="eyebrow">Work item #'+i.id+'</p><h1>'+esc(i.title)+'</h1><p><span class="pill">'+WORK[i.status]+'</span>'+(agentName(i.agent_id)?' For '+esc(agentName(i.agent_id)):"")+'</p></div>'+button("Back","close-work","small")+'</div>'+
+ const i=workOpen,mine=i.role==="owner",edit=i.role!=="view";
+ return '<main class="content form-width"><div class="space"><div><p class="eyebrow">Work item #'+i.id+'</p><h1>'+esc(i.title)+'</h1><p><span class="pill">'+WORK[i.status]+'</span>'+(agentName(i.agent_id)?' For '+esc(agentName(i.agent_id)):"")+(mine?"":' Shared by '+esc(i.owner)+(edit?"":" · View only"))+'</p></div>'+button("Back","close-work","small")+'</div>'+
  (i.details?'<div class="panel work-text">'+esc(i.details)+'</div>':"")+
- '<div class="panel section"><div class="inline"><label for="work-agent" class="visually-hidden">Agent</label><select id="work-agent">'+state.agents.filter(a=>a.enabled).map(a=>'<option value="'+a.id+'" '+(a.id===i.agent_id?"selected":"")+'>'+esc(a.name)+'</option>').join("")+'</select>'+button("Work on this","start-work","primary",state.agents.some(a=>a.enabled)?"":"disabled")+button("Edit","edit-work")+'</div><p class="hint">Opens a new conversation with the item filled in. You can change it before sending.</p></div>'+
- '<div class="panel section"><h3>History</h3>'+(i.notes.length?i.notes.map(n=>'<div class="listrow"><div><strong>'+esc(n.agent_name||"You")+'</strong><p class="work-text">'+esc(n.content)+'</p><p>'+esc(when(n.created_at))+'</p></div>'+(n.chat_id?button("Conversation","open-chat","small",'data-id="'+n.chat_id+'"'):"")+'</div>').join(""):'<p class="hint">No notes yet.</p>')+
- '<form id="note-form"><div class="field"><label for="work-note">Add a note</label><textarea id="work-note" name="content" required maxlength="4000" rows="3"></textarea></div><button class="button" type="submit">Add note</button></form></div></main>';
+ '<div class="panel section"><div class="inline"><label for="work-agent" class="visually-hidden">Agent</label><select id="work-agent">'+state.agents.filter(a=>a.enabled).map(a=>'<option value="'+a.id+'" '+(a.id===i.agent_id?"selected":"")+'>'+esc(a.name)+'</option>').join("")+'</select>'+button("Work on this","start-work","primary",state.agents.some(a=>a.enabled)?"":"disabled")+(edit?button("Edit","edit-work"):"")+'</div><p class="hint">Opens a new conversation with the item filled in. You can change it before sending.</p></div>'+
+ sharePanel(i,mine)+
+ '<div class="panel section"><h3>History</h3>'+(i.notes.length?i.notes.map(n=>'<div class="listrow"><div><strong>'+esc(n.agent_name?n.agent_name+(n.author&&n.author!==state.user.username?" for "+n.author:""):n.author===state.user.username?"You":n.author)+'</strong><p class="work-text">'+esc(n.content)+'</p><p>'+esc(when(n.created_at))+'</p></div>'+(n.chat_id?button("Conversation","open-chat","small",'data-id="'+n.chat_id+'"'):"")+'</div>').join(""):'<p class="hint">No notes yet.</p>')+
+ (edit?'<form id="note-form"><div class="field"><label for="work-note">Add a note</label><textarea id="work-note" name="content" required maxlength="4000" rows="3"></textarea></div><button class="button" type="submit">Add note</button></form>':"")+'</div></main>';
+}
+const ROLE={view:"Can view",edit:"Can edit"};
+function sharePanel(i,mine){
+ const free=people.filter(p=>!i.shares.some(s=>s.user_id===p.id));
+ return '<div class="panel section" id="sharing"><h3>Sharing</h3>'+(i.shares.length?i.shares.map(s=>'<div class="listrow"><div><strong>'+esc(s.username)+'</strong>'+(mine?"":'<p>'+ROLE[s.role]+'</p>')+'</div><div class="actions">'+
+ (mine?'<select data-share="'+s.user_id+'" aria-label="Access for '+esc(s.username)+'">'+Object.entries(ROLE).map(([k,l])=>'<option value="'+k+'" '+(k===s.role?"selected":"")+'>'+l+'</option>').join("")+'</select>'+button("Remove","unshare-work","small",'data-id="'+s.user_id+'"'):
+  s.user_id===state.user.id?button("Leave","leave-work","small"):"")+'</div></div>').join(""):'<p class="hint">Only you can see this item.</p>')+
+ (mine?(free.length?'<form id="share-form" class="inline"><select name="user_id" aria-label="Person">'+free.map(p=>'<option value="'+p.id+'">'+esc(p.username)+'</option>').join("")+'</select><select name="role" aria-label="Access"><option value="edit">Can edit</option><option value="view">Can view</option></select><button class="button" type="submit">Share</button></form>':i.shares.length?"":'<p class="hint">Add people under Team to share with them.</p>')+
+ '<p class="hint">They see the details and the whole history, including earlier notes, but not your conversations. Agents need approval for each change to a shared item.</p>':"")+'</div>';
 }
 function workEditor(){
  const i=workOpen||{title:"",details:"",status:"open"};
@@ -103,9 +114,9 @@ function workEditor(){
  '<div class="field"><label for="w-details">Details</label><textarea id="w-details" name="details" maxlength="8000" rows="8">'+esc(i.details)+'</textarea></div>'+
  '<div class="field"><label for="w-status">Status</label><select id="w-status" name="status">'+Object.entries(WORK).map(([k,l])=>'<option value="'+k+'" '+(k===i.status?"selected":"")+'>'+l+'</option>').join("")+'</select></div>'+
  '<div class="field"><label for="w-agent">For agent</label><select id="w-agent" name="agent_id"><option value="">Any</option>'+state.agents.map(a=>'<option value="'+a.id+'" '+(a.id===i.agent_id?"selected":"")+'>'+esc(a.name)+'</option>').join("")+'</select></div>'+
- '<div class="actions"><button class="button primary" type="submit">Save</button>'+(i.id?button("Delete","delete-work","danger",'type="button"'):"")+'</div></form></main>';
+ '<div class="actions"><button class="button primary" type="submit">Save</button>'+(i.id&&i.role==="owner"?button("Delete","delete-work","danger",'type="button"'):"")+'</div></form></main>';
 }
-const RULES={write:["Change files",["ask","always","allow","block"]],switch:["Switch branches",["ask","allow","block"]],commit:["Commit",["ask","block"]],push:["Push to GitHub",["ask","block"]],pull_request:["Open pull requests",["ask","block"]],remove:["Delete this clone",["ask","block"]]};
+const RULES={write:["Change files",["ask","always","allow","block"]],switch:["Switch branches",["ask","allow","block"]],commit:["Commit",["ask","block"]],push:["Push to GitHub",["ask","block"]],pull_request:["Open pull requests",["ask","block"]],remove:["Delete this clone",["ask","block"]],command:["Run commands",["ask","block"]]};
 const RULE={ask:"Ask",always:"Ask every time",allow:"Allow without asking",block:"Never"};
 function reposPanel(){
  return repos.length?'<div class="section"><h2>Repositories</h2><p class="hint">Your rules for every agent, on top of the tools an administrator granted. “Ask” for file changes follows “Allow for this chat”; “Ask every time” does not. “Allow without asking” also covers scheduled, webhook and chat bot runs.</p>'+
@@ -230,20 +241,24 @@ function chatScreen(){
  '<div class="chat-helper">Your model may run locally or remotely, according to your selected provider.</div></div>';
 }
 const CALL_LABEL={pending:"Needs your approval",approved:"Approved",executing:"Working…",done:"Done",error:"Failed",denied:"Not run",cancelled:"Stopped"};
-const PUBLISH={git_commit:"What will be committed",git_push:"What will be sent",git_open_pr:"Pull request"};
+const PUBLISH={git_commit:"What will be committed",git_push:"What will be sent",git_open_pr:"Pull request",run_command:"What will run",work_update:"Shared item"};
+// Output as a terminal would leave it: no colour codes, and a progress bar shows only its last state.
+const tidy = t => t.replace(/\x1b(\[[0-?]*[ -\/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\))/g,"").split("\n").map(l=>{l=l.replace(/\r+$/,"");return l.slice(l.lastIndexOf("\r")+1);}).join("\n");
+const progressOf = c => live.get(chatId)?.progress[c.id]??c.progress??"";
 function toolCard(c){
  const label=c.label||(tools.find(t=>t.name===c.tool)||{}).label||(c.tool==="hand_off"?"Handoff":c.tool), pending=c.status==="pending"&&!busy();
- const names={url:"Source URL",path:"Workspace path",content:"Proposed file content",connector:"Destination",note:"Memory to add",subject:"Subject",message:"Message",branch:"Branch",create:"Start a new branch",against:"Compare with",file:"File",files:"Only these files",title:"Title",body:"Description",base:"Merge into",draft:"Draft"};
+ const names={url:"Source URL",path:"Workspace path",content:"Proposed file content",connector:"Destination",note:c.tool==="work_update"?"Note to add":"Memory to add",id:"Work item",status:"New status",command:"Command",subject:"Subject",message:"Message",branch:"Branch",create:"Start a new branch",against:"Compare with",file:"File",files:"Only these files",title:"Title",body:"Description",base:"Merge into",draft:"Draft"};
  const scope=c.scope_approved?' <span class="pill">Allowed without asking</span>':"";
  return '<div class="tool-card '+esc(c.status)+'"><div class="space"><strong>'+esc(label)+'</strong><span class="pill">'+esc(CALL_LABEL[c.status]||c.status)+'</span></div>'+scope+
   (c.note?'<p class="tool-purpose">'+esc(c.note)+'</p>':"")+
   Object.entries(c.arguments).filter(([k,v])=>c.label||v!==""&&!(Array.isArray(v)&&!v.length)).map(([k,v])=>'<div class="tool-arg-label">'+esc(names[k]||k)+'</div><pre>'+esc(typeof v==="string"?v:JSON.stringify(v))+'</pre>').join("")+
   (c.preview?'<div class="tool-arg-label">'+(PUBLISH[c.tool]||"Proposed changes")+'</div><pre class="tool-diff">'+esc(c.preview)+'</pre>':"")+
+  (c.status==="executing"?'<pre class="tool-live" data-live="'+c.id+'" aria-live="off" tabindex="0" aria-label="Live output"'+(progressOf(c)?"":" hidden")+'>'+esc(tidy(progressOf(c)))+'</pre>'+(c.tool==="run_command"?'<div class="actions">'+button("■ Stop command","stop-call","danger small",'data-id="'+c.id+'"')+'</div>':""):"")+
   (c.result?'<details'+(c.result.length<600?' open':'')+'><summary>Result</summary><pre>'+esc(c.result)+'</pre></details>':"")+
   (pending?'<div class="actions">'+button("Allow once","approve-call","primary small",'data-id="'+c.id+'"')+
     (c.can_allow_workspace?button("Allow for this chat","allow-workspace","small",'data-id="'+c.id+'"'):"")+
     button("Deny","deny-call","small",'data-id="'+c.id+'"')+'</div>'+
-    (c.can_allow_workspace?'<p class="hint">Allow for this chat covers granted repository cloning and file creation or replacement, including future turns, except where your repository rules say otherwise. Switching branches, commits, pushes, pull requests, repository deletion, web requests, MCP tools, memory and sending messages still require individual approval.</p>':""):"")+'</div>';
+    (c.can_allow_workspace?'<p class="hint">Allow for this chat covers granted repository cloning and file creation or replacement, including future turns, except where your repository rules say otherwise. Switching branches, commits, pushes, pull requests, repository deletion, web requests, commands, MCP tools, memory and sending messages still require individual approval.</p>':""):"")+'</div>';
 }
 function filesScreen(){
  return '<main class="content"><div class="space"><div><p class="eyebrow">Private workspace</p><h1>Your files.</h1><p class="lede">Files and cloned repositories that agents with file tools can use in your conversations. Other users cannot see them.</p></div>'+
@@ -423,6 +438,18 @@ function connectorEditor(){
  '<label class="checklabel"><input type="checkbox" name="enabled" '+(c.enabled?"checked":"")+'> Active</label>'+
  '<div class="actions"><button class="button primary" type="submit">Save connector</button>'+(c.id?button("Delete","delete-connector","danger",'type="button" data-id="'+c.id+'"'):"")+'</div></form></main>';
 }
+const RAN={running:"Running",finished:"Exit ",timeout:"Time limit",stopped:"Stopped",failed:"Failed",interrupted:"Interrupted"};
+function commandsPanel(){
+ const c=commands;
+ if(!c)return "";
+ return '<div class="panel section" id="commands"><h3>Commands <span class="pill '+(c.enabled?"ok":"")+'">'+(c.enabled?"On":"Off")+'</span></h3><p class="hint">Lets agents with the <strong>Run commands</strong> tool run tests and other programs on a copy of a repository. Each command needs its user’s approval, has no network, and cannot change files.</p>'+
+ (c.available?"":'<p class="run-note">The command runner is not running. Start it on the server with docker compose up -d.</p>')+
+ '<form id="commands-form"><label class="checklabel"><input type="checkbox" name="enabled" '+(c.enabled?"checked":"")+'> Allow commands</label>'+
+ '<div class="field"><label for="c-allowed">Allowed commands, one per line</label><textarea id="c-allowed" name="allowed" rows="6" spellcheck="false">'+esc((c.allowed.length?c.allowed:["pytest","python -m pytest","node --test","make test"]).join("\n"))+'</textarea><p class="hint">Anything may follow what you list: “pytest” also allows “pytest -q tests”. Listing only “python” or “node” allows any program in that language. Python, pytest, Node.js, Git and make are installed.</p></div>'+
+ '<div class="field"><label for="c-timeout">Time limit in seconds</label><input id="c-timeout" type="number" name="timeout" min="5" max="600" required value="'+c.timeout+'"></div><button class="button primary" type="submit">Save</button></form>'+
+ '<details class="section"><summary>Command log ('+c.runs.length+(c.runs.length===50?" newest":"")+')</summary>'+(c.runs.map(r=>'<div class="listrow"><div><strong class="mono">'+esc(r.command)+'</strong><p>'+esc(when(r.created_at))+' · '+esc(r.username)+(r.agent_name?' · '+esc(r.agent_name):"")+(r.path?' · '+esc(r.path):"")+(r.seconds!=null?' · '+r.seconds.toFixed(1)+' s':"")+'</p></div><span class="pill">'+RAN[r.status]+(r.status==="finished"?r.exit_code:"")+'</span></div>').join("")||'<p class="hint">Nothing has run yet.</p>')+'</details></div>';
+}
+async function loadCommands(){const shown=screen;commands=await api("/api/commands");if(screen==="settings"&&shown===screen&&editingBot===null&&editingMcp===null&&editingConnector===null)render();}
 function settingsScreen(){
  if(editingConnector!==null)return connectorEditor();
  if(editingMcp!==null)return mcpEditor();
@@ -431,7 +458,7 @@ function settingsScreen(){
  (admin()?'<form id="settings-form" class="panel section"><h3>Appearance</h3><div class="field"><label>Workspace name</label><input name="site_name" value="'+brand()+'" required></div>'+
  '<div class="field"><label>Accent color</label><input type="color" name="accent_color" value="'+esc(state.branding.accent_color)+'" style="height:45px;padding:5px;max-width:130px"></div>'+
  '<button class="button primary" type="submit">Save settings</button></form>':"")+
- accountsPanel()+(admin()?connectorsPanel()+mcpPanel()+botsPanel():"")+
+ accountsPanel()+(admin()?connectorsPanel()+mcpPanel()+botsPanel()+commandsPanel():"")+
  '<div class="panel section"><h3>Your notifications</h3><div class="field"><label for="notify-connector">Also send them to</label><select id="notify-connector"><option value="">Nowhere else</option>'+
  connectors.filter(c=>c.enabled).map(c=>'<option value="'+c.id+'" '+(c.id===state.notify_connector_id?"selected":"")+'>'+esc(c.name)+' ('+KIND[c.kind]+')</option>').join("")+'</select><p class="hint">Others who can see that destination will see the names of your schedules.</p></div></div>'+
  '<div class="panel section"><h3>Change your password</h3><form id="password-form"><div class="field"><label>Current password</label><input type="password" name="old_password" required></div>'+
@@ -455,7 +482,7 @@ function watchRun(){
  if(chatData?.run?.status==="running"&&!live.has(id))pollTimer=setTimeout(()=>{if(viewing(id))reloadChat(id).catch(e=>toast(e.message,true));},2000);
 }
 async function streamRun(id,action,body){
- const run={text:""};live.set(id,run);
+ const run={text:"",progress:{}};live.set(id,run);
  if(viewing(id))render();
  try{
   const r=await fetch("/api/chats/"+id+"/"+action,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json","x-csrf-token":state.csrf},body:body?JSON.stringify(body):undefined});
@@ -469,6 +496,7 @@ async function streamRun(id,action,body){
     const e=JSON.parse(line);
     if(e.type==="delta"){run.notice="";run.text+=e.text;showLive(id,run);}
     else if(e.type==="notice"){run.notice=e.text;showLive(id,run);}
+    else if(e.type==="progress"){const known=run.progress[e.call]??callOf(e.call)?.progress??"";if(e.at<=known.length){run.progress[e.call]=known.slice(0,e.at)+e.text;showProgress(id,e.call);}}
     else if(e.type==="step"){run.text="";if(viewing(id))await reloadChat(id);}
    }
   }
@@ -477,6 +505,14 @@ async function streamRun(id,action,body){
   state.chats=await api("/api/chats").catch(()=>state.chats);
   await reloadChat(id).catch(()=>{});
  }
+}
+const callOf = id => chatData?.messages.flatMap(m=>m.tool_calls||[]).find(c=>c.id===id);
+function showProgress(id,call){
+ const el=$('[data-live="'+call+'"]'),c=callOf(call);
+ if(!viewing(id)||!el||!c)return;
+ const pinned=el.scrollHeight-el.scrollTop-el.clientHeight<40;
+ el.hidden=false;el.textContent=tidy(progressOf(c));
+ if(pinned)el.scrollTop=el.scrollHeight;
 }
 function showLive(id,run){
  const el=$("#live-body"),thread=$(".chat-thread");
@@ -492,7 +528,7 @@ async function startAgent(id){
 }
 document.addEventListener("click",async event=>{
  const screenEl=event.target.closest("[data-screen]");
- if(screenEl){screen=screenEl.dataset.screen;memoryEdit=null;health=null;editingMcp=null;editingBot=null;editingTrigger=null;linkCode=null;editId=null;editingProvider=null;editingSchedule=null;editingConnector=null;if(screen==="notifications"){try{inbox=await api("/api/notifications")}catch(e){toast(e.message,true)}}if(screen==="schedules"){render();loadSchedules().catch(e=>toast(e.message,true));return;}if(screen==="chat"){chatData=null;chatId=null;}workOpen=null;workEdit=false;restoreCheck=null;if(screen==="work"){render();loadWork().catch(e=>toast(e.message,true));return;}if(screen==="files"){try{await loadFiles()}catch(e){toast(e.message,true)}}if(screen==="settings"&&state.user.role==="owner"){savedBackups=await api("/api/backups").catch(()=>[]);}if(screen==="settings"&&admin()){try{audits=await api("/api/audit")}catch(e){toast(e.message,true)}}render();if(screen==="settings")loadBots().catch(()=>{});return;}
+ if(screenEl){screen=screenEl.dataset.screen;memoryEdit=null;health=null;editingMcp=null;editingBot=null;editingTrigger=null;linkCode=null;editId=null;editingProvider=null;editingSchedule=null;editingConnector=null;if(screen==="notifications"){try{inbox=await api("/api/notifications")}catch(e){toast(e.message,true)}}if(screen==="schedules"){render();loadSchedules().catch(e=>toast(e.message,true));return;}if(screen==="chat"){chatData=null;chatId=null;}workOpen=null;workEdit=false;restoreCheck=null;if(screen==="work"){render();loadWork().catch(e=>toast(e.message,true));return;}if(screen==="files"){try{await loadFiles()}catch(e){toast(e.message,true)}}if(screen==="settings"&&state.user.role==="owner"){savedBackups=await api("/api/backups").catch(()=>[]);}if(screen==="settings"&&admin()){try{[audits,commands]=await Promise.all([api("/api/audit"),api("/api/commands")])}catch(e){toast(e.message,true)}}render();if(screen==="settings")loadBots().catch(()=>{});return;}
  const chatEl=event.target.closest("[data-chat]");
  if(chatEl){try{await enterChat(Number(chatEl.dataset.chat))}catch(e){toast(e.message,true)}return;}
  const btn=event.target.closest("[data-action]");
@@ -503,6 +539,7 @@ document.addEventListener("click",async event=>{
    case "logout":memoryEdit=null;health=null;editingMcp=null;editingBot=null;editingTrigger=null;linkCode=null;await api("/api/logout",{method:"POST"});chatData=null;screen="home";await refresh();break;
    case "new-chat":screen="chat";chatData=null;chatId=null;render();break;
    case "cancel-run":btn.disabled=true;await api("/api/chats/"+chatId+"/cancel",{method:"POST"});if(!live.has(chatId))await reloadChat(chatId);break;
+   case "stop-call":btn.disabled=true;await api("/api/tool-calls/"+id+"/stop",{method:"POST"});if(!live.has(chatId))await reloadChat(chatId);break;
    case "retry":await streamRun(chatId,"retry");break;
    case "revoke-workspace":{const chat=chatId;btn.disabled=true;await api("/api/chats/"+chat+"/workspace-approval/revoke",{method:"POST"});await reloadChat(chat);break;}
    case "approve-call":case "allow-workspace":case "deny-call":{const chat=chatId;btn.disabled=true;
@@ -510,7 +547,9 @@ document.addEventListener("click",async event=>{
     if(d.remaining)await reloadChat(chat);else await streamRun(chat,"resume");break;}
    case "cancel-restore":restoreCheck=null;render();break;
    case "create-work":workOpen=null;workEdit=true;render();break;
-   case "open-work":workOpen=await api("/api/work/"+id);render();break;
+   case "open-work":[workOpen,people]=await Promise.all([api("/api/work/"+id),api("/api/people")]);render();break;
+   case "unshare-work":await api("/api/work/"+workOpen.id+"/shares/"+id,{method:"DELETE"});workOpen=await api("/api/work/"+workOpen.id);render();break;
+   case "leave-work":if(confirm("Remove this item from your list? Only its owner can share it with you again.")){await api("/api/work/"+workOpen.id+"/shares/"+state.user.id,{method:"DELETE"});workOpen=null;render();await loadWork();}break;
    case "close-work":workOpen=null;render();await loadWork();break;
    case "edit-work":workEdit=true;render();break;
    case "cancel-work":workEdit=false;render();break;
@@ -591,7 +630,11 @@ document.addEventListener("submit",async event=>{
    }catch(e){restoreCheck=state.claimed&&!state.user?null:r;render();throw e;}
   }else if(form.id==="work-form"){
    const d=await api(workOpen?"/api/work/"+workOpen.id:"/api/work",{method:workOpen?"PUT":"POST",body:JSON.stringify({...body,agent_id:body.agent_id?Number(body.agent_id):null,version:workOpen?.version??null})});
-   workOpen=d;workEdit=false;render();toast("Work item saved");
+   people=await api("/api/people");workOpen=d;workEdit=false;render();toast("Work item saved");
+  }else if(form.id==="share-form"){
+   workOpen=await api("/api/work/"+workOpen.id+"/shares",{method:"PUT",body:JSON.stringify({user_id:Number(body.user_id),role:body.role})});render();toast("Shared");
+  }else if(form.id==="commands-form"){
+   await api("/api/commands",{method:"PUT",body:JSON.stringify({enabled:form.elements.enabled.checked,allowed:body.allowed.split("\n"),timeout:Number(body.timeout)})});await loadCommands();toast("Commands saved");
   }else if(form.id==="note-form"){
    workOpen=await api("/api/work/"+workOpen.id+"/notes",{method:"POST",body:JSON.stringify(body)});render();
   }else if(form.id==="memory-form"){
@@ -658,6 +701,7 @@ document.addEventListener("change",async event=>{
   if(el.id==="b-kind")document.querySelectorAll("[data-bot]").forEach(x=>x.hidden=x.dataset.bot!==el.value);
   if(el.id==="notify-connector"){const v=el.value?Number(el.value):null;await api("/api/profile/notifications",{method:"PUT",body:JSON.stringify({connector_id:v})});state.notify_connector_id=v;toast("Notifications updated");}
   if(el.id==="s-kind")document.querySelectorAll("[data-kind]").forEach(x=>x.hidden=x.dataset.kind!==el.value);
+  if(el.dataset.share){workOpen=await api("/api/work/"+workOpen.id+"/shares",{method:"PUT",body:JSON.stringify({user_id:Number(el.dataset.share),role:el.value})});render();toast("Access changed");}
   if(el.id==="restore-file"&&el.files[0])await checkRestore(el.files[0]);
   if(el.dataset.rule){
    const repo=el.closest("[data-repo]").dataset.repo;

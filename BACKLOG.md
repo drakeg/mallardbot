@@ -21,7 +21,10 @@
 | Done | Password recovery | Owner can reset an account from the server |
 | Done | Agent handoffs | Admin-chosen targets, provenance and audit |
 | Done | Shared work items | One list across a person's conversations and agents |
-| P2 | Team work items | Share chosen items with other people, with approval of agent changes |
+| Done | Team work items | Share chosen items with other people, with approval of agent changes |
+| Done | Isolated commands | Off by default, allowlist, approval, limits, audit, live output and stop |
+| P2 | Keep command changes | Offer the files a command changed as a diff to approve |
+| P2 | Command packages | Administrator-approved dependencies for the runner without opening its network |
 | Done | Outbound connectors | Webhook, Slack, Discord and email, with approval |
 | Done | Inbound connectors | Telegram and Discord bots, webhook triggers |
 | Done | Git publishing | Commit, push and open a pull request, each with approval |
@@ -37,7 +40,7 @@ Provider reliability increment: discovery diagnostics and model-list validation 
 
 - PostgreSQL future major upgrades: validate migration and rollback on a separate volume before changing the supported image major.
 
-- P0: Action-capable agents — public GitHub cloning and workspace inspection (current increment); GitHub tokens and branch/status/diff tools are done, and so are commit, push and pull requests; next: isolated allowlisted command execution with explicit permission, time/resource limits and audit.
+- P0: Action-capable agents — public GitHub cloning and workspace inspection (current increment); GitHub tokens and branch/status/diff tools are done, and so are commit, push and pull requests, and isolated allowlisted commands.
 - P1: General connector/MCP capabilities with per-agent grants, user approval, scoped credentials, and action results.
 
-- Done: Chat-scoped workspace approvals and detailed action previews. Per-repository rules are done. Next: progress streaming from long-running commands, and isolated command execution.
+- Done: Chat-scoped workspace approvals and detailed action previews. Per-repository rules, live output from long-running commands, and isolated command execution are done.

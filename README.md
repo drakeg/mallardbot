@@ -11,7 +11,7 @@ Your agents. Your models. Your control.
 
 **MallardBot** is an independently developed, self-hosted AI agent workspace for people and small teams who want to use their **own models**. Connect any OpenAI-compatible endpoint, including Ollama, LM Studio, vLLM, llama.cpp, or a private inference gateway. Configure private LAN HTTP endpoints (RFC1918) or authenticated HTTPS servers without changing application code.
 
-## What works (v0.7.0 candidate)
+## What works (v0.8.0 candidate)
 
 - Browser-first workspace with configurable branding and responsive design
 - First-run owner setup; no preset admin credentials or setup token
@@ -23,7 +23,8 @@ Your agents. Your models. Your control.
 - Streaming responses with stop, retry and regenerate; a response keeps running if you close the tab
 - Agent tools, off by default: current time, list/read/write workspace files, clone GitHub repositories (private ones with your own token), work on branches, commit, push and open pull requests, fetch public web pages
 - Your own rules for each repository: ask, allow or block file changes, branch switches, commits, pushes, pull requests and removal
-- Shared work items that carry over between your conversations and agents
+- Work items that carry over between your conversations and agents, and that you can share with chosen people
+- Allowlisted commands, such as test suites, in an isolated container: off by default, approved one by one, with live output, a stop button and a log
 - Detailed action previews, per-call or conversation-scoped workspace approvals, recorded in the audit log
 - Schedules: run an agent at set times or intervals, with retries, catch-up after downtime and a run history
 - Handoffs: an agent can pass a conversation to other agents an administrator chose
@@ -68,24 +69,47 @@ Edit an agent to grant tools. An agent with no grants cannot use any, and the mo
 |---|---|
 | Current time, list files, read files, repository status, changes and branch list | Automatically, once granted |
 | Write files, clone repositories | Approve once or allow granted workspace actions for this conversation |
-| Work items | Automatically, once granted |
+| Work items | Automatically, once granted. Changing an item that other people can see needs approval |
+| Run commands | Only after an administrator turns commands on, and you approve that exact command |
 | Commit, push to GitHub, open pull requests | Only after you approve that exact commit, push or pull request |
 | Switch branches, remove repositories, fetch web pages, send messages, save to memory | Only after the chat's user approves that exact call |
 
 - Files live in `/data/workspaces/<user id>`: Ordinary file tools support UTF-8 text up to 1 MB per file. Workspace capacity is 100 MB and 5,000 files per user, including Git metadata. They are not encrypted at rest.
 - **Allow for this chat** approves pending and future granted clone/write actions in that conversation until revoked. It can replace local files; review the exact path, content, and bounded diff before granting. Read/list tools already run without additional approval. Deletes, general web fetches and outbound messages always ask first. Approval scope is not shared across conversations or agent handoffs and is cleared when the agent is edited. Revoke from the chat banner when idle (or stop an active response first).
-- To clone a repository, open Agents → Edit / mascot → Tools, enable **Clone GitHub repositories**, **List workspace files** and **Read workspace files**, and save. Ask the agent to clone a GitHub HTTPS URL, approve the tool call, then inspect the files. Clones are shallow default-branch checkouts under `repositories/owner/repo` in your persistent workspace. Existing folders are never overwritten. Arbitrary hosts, submodules, full history, and running repository code are not supported. Git metadata is hidden from file tools but included in backups. Enable Remove cloned repositories only if desired; it requires approval and permanently deletes the local clone.
+- To clone a repository, open Agents → Edit / mascot → Tools, enable **Clone GitHub repositories**, **List workspace files** and **Read workspace files**, and save. Ask the agent to clone a GitHub HTTPS URL, approve the tool call, then inspect the files. Clones are shallow default-branch checkouts under `repositories/owner/repo` in your persistent workspace. Existing folders are never overwritten. Arbitrary hosts, submodules and full history are not supported. Git metadata is hidden from file tools but included in backups. Enable Remove cloned repositories only if desired; it requires approval and permanently deletes the local clone.
 - **Private repositories:** under **Settings → Your connected accounts**, paste a fine-grained GitHub token for the repositories you want: read-only Contents access to read, or read and write for Contents and Pull requests to publish. It is encrypted, used only in your own conversations, and tried only after access without it fails. Anything read from a repository goes to the agent's model.
 - **Branch tools:** status, changes and branch list run without asking. Switching branches asks first, downloads the branch if needed, and stops if local changes would be lost.
 - **Publishing:** the agent asks separately to commit, push and open a pull request. Each request shows the diff, the commits or the branches. If the repository changes before you approve, nothing happens and the agent must ask again. Pushes are never forced, and never go to the repository's main branch. Commits use your GitHub name once it is connected.
-- **Repository rules:** under **Files → Repositories**, choose what agents may do in each clone. **Ask every time** ignores "Allow for this chat"; **Allow without asking** exists only for file changes and branch switches, and also covers scheduled, webhook and bot runs; **Never** blocks the action. Rules are yours alone and stay if you remove the clone.
+- **Repository rules:** under **Files → Repositories**, choose what agents may do in each clone. **Ask every time** ignores "Allow for this chat"; **Allow without asking** exists only for file changes and branch switches, and also covers scheduled, webhook and bot runs; **Never** blocks the action, including commands. Rules are yours alone and stay if you remove the clone.
 - URL fetching reaches public addresses on ports 80 and 443 only. Private, loopback and cloud-metadata addresses are blocked, and a redirect to another site needs a new approval. It connects directly and does not use an outbound proxy.
 - Granting both file reading and web fetching lets a model put file contents in a URL. Check the full address before approving.
 - A turn stops after 8 model steps. After a server restart, unfinished responses are marked interrupted and pending approvals remain.
 
-## Shared work items
+## Commands
 
-**Work** is one task list for all your conversations and agents. Add items yourself, or grant the work item tools so agents can list, read, add and update them. Each item keeps a history of who did what, with a link to the conversation. **Work on this** opens a new conversation with the item filled in. Nobody else sees your items. Agents change them without asking, so treat their text as you would any agent's answer.
+Agents can run tests and other programs on a copy of a repository. This is **off** until an administrator turns it on under **Settings → Commands** and lists what may run, one command per line. Then grant **Run commands** to an agent.
+
+- **Approval:** you approve every command and see its exact words, files and limits first. There is no "allow for this chat". If the files or the limits change before you approve, nothing runs.
+- **Allowlist:** `pytest` allows `pytest -q tests`, but not `python`. There is no shell, so pipes, redirects and `&&` are refused. Listing a whole language, such as `python` or `node`, allows any program in it.
+- **Isolation:** commands run in the separate `runner` container. It has no network, no MallardBot data, keys or accounts, a read-only system and no privileges. Each command gets its own account, one runs at a time, and everything is wiped afterwards.
+- **Limits:** 60 seconds by default (up to 600), 1 GB of memory, one processor, 256 processes and 100 KB of output. Set `MALLARDBOT_RUNNER_MEMORY` and `MALLARDBOT_RUNNER_CPUS` to change the container's share.
+- **Changes are discarded.** The result names the files a command wrote, but your workspace stays as it was. Git metadata and symbolic links are not copied.
+- Output appears live in the chat. **Stop command** ends only the command, and the agent carries on. **Stop** ends the whole answer.
+- Python, pytest, Node.js, Git and make are installed. Packages cannot be downloaded while a command runs; add what you need to the `runner` stage of the `Dockerfile`.
+- Administrators see who ran what, when and how it ended in the command log. It keeps the newest 1,000 commands and never the output.
+
+Containers share the server's kernel. Turn this on only for people you trust with the server, and treat unknown repositories with care. Without Docker Compose there is no runner, so commands stay unavailable.
+
+## Work items
+
+**Work** is one task list for all your conversations and agents. Add items yourself, or grant the work item tools so agents can list, read, add and update them. Each item keeps a history of who did what, with a link to the conversation. **Work on this** opens a new conversation with the item filled in. Agents change your private items without asking, so treat their text as you would any agent's answer.
+
+Nobody else sees an item until you share it. Open it and choose a person under **Sharing**:
+
+- **Can view** shows the details and the whole history, including notes from before you shared it. **Can edit** also allows changes and notes. Only you can share or delete the item, and people can leave it.
+- Conversations are never shared. Links to them show only for the person they belong to.
+- Once an item is shared, an agent needs its user's approval for each change, whoever owns the item. If the item or its audience changes first, the agent must ask again.
+- Everyone with an account can see the usernames of other active accounts, to choose from.
 
 ## Handoffs
 
@@ -169,7 +193,7 @@ python -m playwright install chromium
 python scripts/browser_smoke.py  # isolated app + scripted model server
 # Against a real model:
 MALLARDBOT_E2E_URL=http://127.0.0.1:11434/v1 MALLARDBOT_E2E_MODEL=qwen3:4b python scripts/browser_smoke.py
-scripts/docker_smoke.sh  # HTTPS + PostgreSQL deployment, then restore; needs test ports 18080, 18443 and 18099
+scripts/docker_smoke.sh  # HTTPS + PostgreSQL deployment, command isolation, then restore; needs test ports 18080, 18443 and 18099
 ```
 
 Change your password under Settings; previous sessions are revoked. If the owner is locked out, run `docker compose exec mallardbot python -m app.recover` on the server ([details](docs/DEPLOYMENT.md#forgotten-password)). Users are created or disabled in Team by an owner or delegated administrator.

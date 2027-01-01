@@ -19,6 +19,7 @@ grep -qi 'set-cookie:.*secure' "$work/headers"
 grep -qi '^strict-transport-security' "$work/headers"
 [ "$(curl -sk -o /dev/null -w '%{http_code}' -H 'Origin: https://evil.test' -H 'Content-Type: application/json' -d "$creds" https://localhost:18443/api/login)" = 400 ]
 echo "PASS owner setup over HTTPS on PostgreSQL"
+"${https[@]}" exec -T mallardbot python - < scripts/runner_check.py
 "${https[@]}" exec -T mallardbot python -m app.backup create - > "$work/backup.tar.gz"
 "${plain[@]}" run --rm -T mallardbot python -m app.backup restore - < "$work/backup.tar.gz"
 "${plain[@]}" up -d

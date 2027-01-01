@@ -1,16 +1,16 @@
 """Each person's own rules for what agents may do in one cloned repository.
 
 Rules only decide between blocking, asking and not asking. An agent still needs the administrator's
-tool grant, and commits, pushes and pull requests can never skip approval.
+tool grant, and commits, pushes, pull requests and commands can never skip approval.
 """
 from sqlalchemy import select
 from .db import RepoRule
 from .tools import WORKSPACE_AUTO_TOOLS
 
-ACTIONS = {"write_file": "write", "git_switch": "switch", "git_commit": "commit", "git_push": "push", "git_open_pr": "pull_request", "git_remove": "remove"}
+ACTIONS = {"write_file": "write", "git_switch": "switch", "git_commit": "commit", "git_push": "push", "git_open_pr": "pull_request", "git_remove": "remove", "run_command": "command"}
 # ask: the usual approval. always: ask even when the conversation allows file changes. allow: do not ask.
 CHOICES = {"write": ("ask", "always", "allow", "block"), "switch": ("ask", "allow", "block"), "commit": ("ask", "block"),
-    "push": ("ask", "block"), "pull_request": ("ask", "block"), "remove": ("ask", "block")}
+    "push": ("ask", "block"), "pull_request": ("ask", "block"), "remove": ("ask", "block"), "command": ("ask", "block")}
 
 def repo_of(path):
     """owner/name of the repository a workspace path is in. Lower case, as some disks ignore case."""

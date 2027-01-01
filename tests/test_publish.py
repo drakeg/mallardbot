@@ -119,7 +119,7 @@ def test_approval_covers_exactly_what_was_shown(app):
 
 def test_repository_rules(app):
     write = lambda text, path=P + "/README.md": ("write_file", {"path": path, "content": text})
-    assert app.http.get("/api/repositories").json() == [{"repo": "ex/private", "cloned": True, "rules": dict.fromkeys(("write", "switch", "commit", "push", "pull_request", "remove"), "ask")}]
+    assert app.http.get("/api/repositories").json() == [{"repo": "ex/private", "cloned": True, "rules": dict.fromkeys(("write", "switch", "commit", "push", "pull_request", "remove", "command"), "ask")}]
     for bad in ({"push": "allow"}, {"commit": "allow"}, {"nope": "ask"}): assert app.http.put("/api/repositories/ex/private/rules", json={"rules": bad}).status_code == 422
     assert app.http.put("/api/repositories/ex/other/rules", json={"rules": {"write": "block"}}).status_code == 404
     rule(app, write="allow"); assert app.ask(write("a"))[0]["status"] == "done"

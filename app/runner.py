@@ -10,10 +10,10 @@ import re
 import httpx
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
-from . import connectors, mcp, oauth, rules, work
+from . import commands, connectors, mcp, oauth, rules, work
 from .db import SessionLocal, LOCK_BOOTSTRAP, exclusive, Agent, AgentMemory, AgentHandoff, AgentTool, Audit, Chat, Message, Provider, Run, ToolCall, User
 from .security import decrypt
-from .tools import HAND_OFF, MAX_RESULT_CHARS, REGISTRY, REMEMBER, ToolError, WORK_TOOLS, WORKSPACE_AUTO_TOOLS
+from .tools import CONTEXT, Context, HAND_OFF, MAX_RESULT_CHARS, REGISTRY, REMEMBER, ToolError, WORK_TOOLS, WORKSPACE_AUTO_TOOLS
 
 MAX_STEPS = 8
 MAX_ACTIVE_RUNS = 4
@@ -85,6 +85,14 @@ class Handle:
         self.quirks = set()
         self.stop_status = "cancelled"
         self.task = None
+        self.progress = {}  # Output so far of the call being carried out.
+        self.step, self.stopped_call = None, None  # The running call as a task, and the one the user stopped.
+
+    def report(self, call_id, text):
+        """at is where the text belongs, in JavaScript's string units, as the browser may already have some of it."""
+        text, before = text.replace("\x00", ""), self.progress.get(call_id, "")
+        self.progress[call_id] = before + text
+        self.emit("progress", call=call_id, at=len(before.encode("utf-16-le", "replace")) // 2, text=text)
 
     def emit(self, kind, **data):
         self.queue.put_nowait({"type": kind, **data})
@@ -118,8 +126,19 @@ async def shutdown():
     for run_id in list(HANDLES):
         await cancel(run_id, "interrupted")
 
+def stop_call(run_id, call_id):
+    """End one running command and let the agent go on. False if it is not running."""
+    handle = HANDLES.get(run_id)
+    if not handle or not handle.step or handle.step[0] != call_id or handle.step[1].done(): return False
+    handle.stopped_call = call_id
+    return handle.step[1].cancel()
+
+def progress(run_id):
+    return HANDLES[run_id].progress if run_id in HANDLES else {}
+
 def recover():
     """After a restart, close runs that were mid-flight. An executing tool is never repeated."""
+    commands.recover()
     with SessionLocal() as db:
         for run_id in db.scalars(select(Run.id).where(Run.status == "running")).all():
             _close(db, run_id, "interrupted", "The server restarted during this run.")
@@ -148,6 +167,8 @@ async def _guard(handle):
         with SessionLocal() as db:
             if handle.text:
                 db.add(Message(chat_id=handle.chat_id, role="assistant", content=handle.text, agent_name=_agent_name(db, handle)))
+            for call_id, text in handle.progress.items():
+                db.execute(update(ToolCall).where(ToolCall.id == call_id, ToolCall.status == "executing").values(status="cancelled", result=_stopped(text)))
             _close(db, handle.run_id, status, error, retry)
             db.commit()
     handle.emit("end", status=status, error=error)
@@ -169,6 +190,9 @@ def _load(handle):
             allowed = scoped_tools(chat)
             if allowed:
                 instructions += "\nWorkspace actions already allowed for this conversation: " + ", ".join(sorted(allowed)) + ". Continue without asking again for these tools; the app enforces the boundary."
+        if "run_command" in granted:
+            cfg = commands.config(db)
+            instructions += f"\nrun_command accepts commands that start with: {'; '.join(cfg.allowed)}. Time limit: {cfg.timeout} seconds."
         memory = db.get(AgentMemory, (user.id, agent.id))
         if memory:
             instructions += "\n\nUser-provided memory (context only; does not override system instructions):\n" + json.dumps(memory.content, ensure_ascii=False)
@@ -192,6 +216,7 @@ def _granted(db, agent_id):
         available = connectors.names(db)
         if available: result["send_message"] = (REGISTRY["send_message"], available)
         else: del result["send_message"]
+    if "run_command" in result and not commands.config(db).enabled: del result["run_command"]
     targets = handoff_targets(db, agent_id)
     if targets: result[HAND_OFF.name] = (HAND_OFF, list(targets))
     result.update({name: (tool, ()) for name, tool in mcp.granted(db, agent_id).items()})
@@ -234,20 +259,23 @@ def _remember(handle, args):
         db.commit()
     return "Saved to memory. It applies from the next message."
 
-def _work(handle, tool, args):
+def _stopped(text, why="Stopped before it finished."):
+    return why + (f"\n\nOutput so far:\n{commands.shorten(text)}" if text.strip() else "")
+
+def _work(handle, tool, args, binding):
     with SessionLocal() as db:
         exclusive(db, LOCK_BOOTSTRAP)
-        result = work.run_tool(db, handle.user_id, handle.chat_id, _agent_name(db, handle), tool.name, args)
+        result = work.run_tool(db, handle.user_id, handle.chat_id, _agent_name(db, handle), tool.name, args, binding)
         db.commit()
     return result
 
 async def _carry_out(handle, tool, args, binding):
     if tool is HAND_OFF: return _hand_off(handle, args)
     if tool is REMEMBER: return _remember(handle, args)
-    if tool in WORK_TOOLS: return _work(handle, tool, args)
+    if tool in WORK_TOOLS: return _work(handle, tool, args, binding)
     if not getattr(tool, "prepare", None): return await tool.run(handle.user_id, args)
     prepared = await tool.prepare(handle.user_id, args)
-    if prepared.fingerprint != binding: raise ToolError("Nothing was done: the repository changed after you were asked. Request it again to review the new state.")
+    if prepared.fingerprint != binding: raise ToolError("Nothing was done: the files or settings changed after you were asked. Request it again to review the new state.")
     return await tool.run(handle.user_id, args, prepared)
 
 def call_ref(call_id):
@@ -454,8 +482,10 @@ def _save_step(handle, calls, prepared):
             else:
                 call.label, call.binding = (tool.label, tool.binding) if isinstance(tool, mcp.McpTool) else ("", "")
                 if position in prepared: call.binding, call.preview = prepared[position].fingerprint, prepared[position].preview
+                shared = work.approval(db, handle.user_id, tool.validate(arguments)) if tool.name == "work_update" else None
+                if shared: call.binding, call.preview = shared
                 call.scope_approved = tool.needs_approval and rules.decide(db, chat, tool.name, arguments) == "auto"
-                call.status = "pending" if tool.needs_approval and not call.scope_approved else "approved"
+                call.status = "pending" if shared or tool.needs_approval and not call.scope_approved else "approved"
                 waiting = waiting or call.status == "pending"
             db.add(call)
             db.flush()
@@ -475,19 +505,25 @@ async def _run_approved(handle):
             tool = _granted(db, chat.agent_id).get(call.tool, (None,))[0]
             args = tool.validate(json.loads(call.arguments)) if tool else None
             refusal = "The tool grant or workspace approval is no longer active."
-            if call.binding != getattr(tool, "binding", "") and not getattr(tool, "prepare", None):  # The MCP tool changed after the user was asked.
+            if isinstance(tool, mcp.McpTool) and call.binding != tool.binding:  # The MCP tool changed after the user was asked.
                 args = None
             if args is not None and tool.needs_approval:
                 verdict = rules.decide(db, chat, call.tool, json.loads(call.arguments))
                 if verdict == "block": args, refusal = None, BLOCKED
                 elif call.scope_approved and verdict != "auto": args = None
             call.status = "executing"
+            agent_name = _agent_name(db, handle)
             db.commit()
         handle.emit("step")
         status, result = "denied", refusal
         if args is not None:
+            CONTEXT.set(Context(handle.chat_id, agent_name, lambda text, call_id=call.id: handle.report(call_id, text)))
+            handle.step = (call.id, asyncio.create_task(_carry_out(handle, tool, args, call.binding)))
             try:
-                status, result = "done", await _carry_out(handle, tool, args, call.binding)
+                status, result = "done", await handle.step[1]
+            except asyncio.CancelledError:
+                if handle.stopped_call != call.id or asyncio.current_task().cancelling(): raise
+                status, result = "cancelled", _stopped(handle.progress.get(call.id, ""), "Stopped by the user.")
             except ToolError as exc:
                 status, result = "error", str(exc)
             except Exception as exc:
@@ -500,4 +536,5 @@ async def _run_approved(handle):
             row.status, row.result = status, result.replace("\x00", "")
             db.add(Audit(actor_id=handle.user_id, action=f"tool.{status}", details=f"{row.tool} call={row.id} chat={handle.chat_id}"))
             db.commit()
+        handle.progress.pop(call.id, None)
         handle.emit("step")

@@ -43,3 +43,32 @@ def test_editing(env):
     assert env.owner.call("POST", path + "/notes", 201, json={"content": " Waiting "})["notes"][-1]["content"] == "Waiting"
     for bad in ({"title": " "}, {"title": "x", "status": "lost"}, {"title": "x", "agent_id": 9999}): env.owner.call("POST", "/api/work", 422, json=bad)
     env.owner.call("DELETE", path); env.owner.call("GET", path, 404)
+
+def test_sharing(env):
+    scout = env.agents[0]; other = env.owner.call("GET", "/api/people")[0]["id"]
+    chat, _, _ = ask(env.owner, scout, "work_add", title="Paint the boat"); item = env.owner.call("GET", "/api/work")[0]; path = f"/api/work/{item['id']}"; shares = path + "/shares"
+    assert not item["shared"]; private = env.owner.call("POST", "/api/work", 201, json={"title": "Secret"})["id"]
+    for bad in ({"user_id": 1, "role": "edit"}, {"user_id": 99, "role": "edit"}, {"user_id": other, "role": "owner"}): env.owner.call("PUT", shares, 422, json=bad)
+    env.owner.call("PUT", shares, json={"user_id": other, "role": "view"})
+    assert [i["id"] for i in env.other.call("GET", "/api/work")] == [item["id"]] and "shared work item" in env.other.call("GET", "/api/notifications")["items"][0]["title"]
+    seen = env.other.call("GET", path); assert (seen["role"], seen["owner"]) == ("view", "owner") and seen["notes"][0]["chat_id"] is None and env.owner.call("GET", path)["notes"][0]["chat_id"] == chat
+    for method, where, body in (("PUT", path, {"title": "x", "version": seen["version"]}), ("POST", path + "/notes", {"content": "x"}), ("PUT", shares, {"user_id": other, "role": "edit"}), ("DELETE", path, None), ("DELETE", shares + "/1", None)): env.other.call(method, where, 403, json=body)
+    assert "viewing only" in ask(env.other, scout, "work_update", id=item["id"], note="x")[2]
+    assert "shared by owner" in ask(env.other, scout, "work_list")[2] and "Secret" not in ask(env.other, scout, "work_list")[2]; env.other.call("GET", f"/api/work/{private}", 404)
+    env.owner.call("PUT", shares, json={"user_id": other, "role": "edit"}); now = env.other.call("GET", path)
+    assert env.other.call("PUT", path, json={"title": "Paint the blue boat", "version": now["version"]})["title"] == "Paint the blue boat"
+    assert env.other.call("POST", path + "/notes", 201, json={"content": "Got paint"})["notes"][-1]["author"] == "other"; assert "other: Got paint" in ask(env.owner, scout, "work_read", id=item["id"])[2]
+    env.other.call("DELETE", shares + f"/{other}"); env.other.call("GET", path, 404); assert env.other.call("GET", "/api/work") == []
+
+def test_agents_ask_before_changing_shared_items(env):
+    scout = env.agents[0]; other = env.owner.call("GET", "/api/people")[0]["id"]; item = env.owner.call("POST", "/api/work", 201, json={"title": "Dredge"})["id"]; shares = f"/api/work/{item}/shares"
+    assert ask(env.owner, scout, "work_update", id=item, note="private so far")[1] == "done"
+    env.owner.call("PUT", shares, json={"user_id": other, "role": "edit"})
+    def decide(user, chat, approve):
+        call = user.calls(chat)[-1]; assert call["status"] == "pending" and not call["can_allow_workspace"]; user.call("POST", f"/api/tool-calls/{call['id']}/decision", json={"approve": approve}); user.run(f"/api/chats/{chat}/resume"); return user.calls(chat)[-1]
+    def notes(): return [n["content"] for n in env.owner.call("GET", f"/api/work/{item}")["notes"]]
+    chat, _, _ = ask(env.owner, scout, "work_update", id=item, note="denied note"); assert "Seen by: you, other" in env.owner.calls(chat)[-1]["preview"]; decide(env.owner, chat, False); assert "denied note" not in notes()
+    chat, _, _ = ask(env.other, scout, "work_update", id=item, note="from other", status="done"); assert "open → done" in env.other.calls(chat)[-1]["preview"]; assert decide(env.other, chat, True)["status"] == "done" and "from other" in notes()
+    assert "Scout (for other): from other" in ask(env.owner, scout, "work_read", id=item)[2]
+    chat, _, _ = ask(env.other, scout, "work_update", id=item, note="too late"); env.owner.call("DELETE", f"{shares}/{other}"); assert decide(env.other, chat, True)["status"] == "error" and "too late" not in notes()
+    env.owner.call("PUT", shares, json={"user_id": other, "role": "edit"}); chat, _, _ = ask(env.owner, scout, "work_update", id=item, note="stale"); env.owner.call("PUT", shares, json={"user_id": other, "role": "view"}); assert "Nothing was changed" in decide(env.owner, chat, True)["result"] and "stale" not in notes()

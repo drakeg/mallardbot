@@ -15,6 +15,7 @@ import signal
 import tempfile
 from pathlib import Path
 import socket
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from html.parser import HTMLParser
@@ -34,6 +35,14 @@ SEGMENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_. \-]{0,99}")
 
 class ToolError(Exception):
     """A failure that is safe to show to the user and the model."""
+
+@dataclass(frozen=True)
+class Context:
+    """The call being carried out. report shows text in the chat while the tool is still working."""
+    chat_id: int
+    agent_name: str
+    report: Callable[[str], None]
+CONTEXT: ContextVar[Context | None] = ContextVar("tool_context", default=None)
 
 # --- Workspace files -------------------------------------------------------
 
@@ -250,7 +259,7 @@ def repo_location(url):
         raise ToolError("Invalid repository name")
     return f"{GITHUB}/{owner}/{name}.git", f"repositories/{owner.lower()}/{name.lower()}"
 
-async def run_git(root, args, cwd, network=False, token="", timeout=GIT_TIMEOUT, extra=None):
+async def run_git(root, args, cwd, network=False, token="", timeout=GIT_TIMEOUT, extra=None, progress=False):
     """(exit code, output). Starts without any of the host's Git settings, keys or credentials."""
     git = shutil.which("git")
     if not git:
@@ -265,12 +274,20 @@ async def run_git(root, args, cwd, network=False, token="", timeout=GIT_TIMEOUT,
             basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
             env |= {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"http.{GITHUB}/.extraHeader", "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}"}
     process = await asyncio.create_subprocess_exec(git, *(x for f in flags for x in ("-c", f)), *args, env=env, cwd=cwd,
-        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE if progress else asyncio.subprocess.DEVNULL, start_new_session=True)
     output = bytearray()
     async def collect():
         while chunk := await process.stdout.read(65536):
             output.extend(chunk[:MAX_GIT_OUTPUT - len(output)])
-    reader = asyncio.create_task(collect())
+    async def follow():
+        """Show Git's own progress lines, and nothing else it says."""
+        context, left = CONTEXT.get(), 50_000
+        while chunk := await process.stderr.read(4096):
+            for line in re.findall(r"(?:Receiving objects|Resolving deltas|Updating files): +\d+%[^\r\n]*", chunk.decode("utf-8", "replace")):
+                left -= len(line) + 1
+                if context and left > 0: context.report("\r" + line)
+            await asyncio.sleep(.2)
+    reader, watcher = asyncio.create_task(collect()), asyncio.create_task(follow()) if progress else None
     try:
         async with asyncio.timeout(timeout):
             while process.returncode is None:
@@ -293,6 +310,7 @@ async def run_git(root, args, cwd, network=False, token="", timeout=GIT_TIMEOUT,
             # Our own process held these, and it is gone.
             for name in GIT_LOCKS: (Path(cwd) / ".git" / name).unlink(missing_ok=True)
         reader.cancel()
+        if watcher: watcher.cancel()
 
 async def with_access(user_id, attempt):
     """Try without credentials, then with the person's GitHub token. attempt(token) returns an exit code."""
@@ -311,8 +329,8 @@ async def clone_repository(user_id, url):
     stage = Path(tempfile.mkdtemp(prefix=".clone-", dir=root))
     async def attempt(token):
         shutil.rmtree(stage / "repo", ignore_errors=True)
-        return (await run_git(root, ["clone", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules", "--template=",
-            "--", canonical, str(stage / "repo")], stage, network=True, token=token, timeout=CLONE_TIMEOUT))[0]
+        return (await run_git(root, ["clone", "--progress", "--depth=1", "--no-tags", "--no-recurse-submodules", "--template=",
+            "--", canonical, str(stage / "repo")], stage, network=True, token=token, timeout=CLONE_TIMEOUT, progress=True))[0]
     try:
         if await with_access(user_id, attempt):
             raise ToolError("Git clone failed. Check that the repository exists and is reachable. For a private one, connect a GitHub token with access to it under Settings.")
@@ -583,6 +601,10 @@ class PullRequestArgs(RepoArgs):
     base: str = Field(default="", max_length=200, description="Branch to merge into. Leave empty for the repository's main branch")
     draft: bool = Field(default=False, description="true opens it as a draft")
 
+class CommandArgs(Args):
+    command: str = Field(min_length=1, max_length=1000, description="One command with its arguments, for example: pytest -q. No pipes, redirects or &&")
+    path: str = Field(default="", max_length=300, description="Cloned repository to run it in: repositories/owner/repo. Leave empty for the user's own files outside repositories")
+
 class WorkListArgs(Args):
     status: str = Field(default="", pattern=r"^(|open|in_progress|blocked|done)$", description="Only items with this status: open, in_progress, blocked or done. Leave empty for everything unfinished")
 class WorkReadArgs(Args):
@@ -632,6 +654,13 @@ async def _git_branches(user_id, args):
 async def _git_switch(user_id, args):
     return await git_switch(user_id, args.path, args.branch, args.create)
 
+async def _prepare_command(user_id, args):
+    from .commands import prepare
+    return await prepare(user_id, args)
+async def _command(user_id, args, prepared):
+    from .commands import run
+    return await run(user_id, args, prepared)
+
 async def _remove_repo(user_id, args):
     return remove_repository(user_id, args.path)
 
@@ -664,12 +693,13 @@ HAND_OFF = Tool("hand_off", "Hand off to another agent", "Pass this conversation
 # The runner carries this one out too, because memory belongs to one user and one agent.
 REMEMBER = Tool("remember", "Save to memory", "Add one lasting fact or preference to the user's memory for this agent. Use it when the user asks you to remember something. The user must approve. Never save secrets.", RememberArgs, True, None)
 
-# These too: each change records the agent and conversation it came from. Items are private to the user, so they need no approval.
+# These too: each change records the agent and conversation it came from. A private item needs no approval; changing one that
+# other people can see does (work.approval).
 WORK_TOOLS = (
-    Tool("work_list", "List work items", "List the user's shared work items. Every agent and conversation of this user sees the same list.", WorkListArgs, False, None),
-    Tool("work_read", "Read a work item", "Read one shared work item with its details and history.", WorkReadArgs, False, None),
-    Tool("work_add", "Add work items", "Add a shared work item, for follow-up in another conversation or by another agent.", WorkAddArgs, False, None),
-    Tool("work_update", "Update work items", "Add a note to a shared work item, and change its status if needed.", WorkUpdateArgs, False, None),
+    Tool("work_list", "List work items", "List the user's work items, including ones other people shared with them. Every agent and conversation of this user sees the same list.", WorkListArgs, False, None),
+    Tool("work_read", "Read a work item", "Read one work item with its details and history.", WorkReadArgs, False, None),
+    Tool("work_add", "Add work items", "Add a work item to the user's own list, for follow-up in another conversation or by another agent.", WorkAddArgs, False, None),
+    Tool("work_update", "Update work items", "Add a note to a work item, and change its status if needed. If other people can see the item, the user must approve.", WorkUpdateArgs, False, None),
 )
 
 # Explicit allowlist: new tools are never automatically covered.
@@ -689,6 +719,7 @@ REGISTRY = {t.name: t for t in (
     Tool("git_commit", "Commit repository changes", "Commit changes in a cloned repository to its current branch. Call it alone, after your file changes are finished. The user sees the full diff and must approve. Stays in the workspace until pushed.", CommitArgs, True, git_commit, prepare_commit),
     Tool("git_push", "Push to GitHub", "Push the current branch of a cloned repository to GitHub. Call it alone, after committing. The user must approve. Never forces, and never pushes to the repository's main branch: work on another branch.", RepoArgs, True, git_push, prepare_push),
     Tool("git_open_pr", "Open pull requests", "Open a GitHub pull request for the current branch of a cloned repository. Call it alone, after pushing. The user must approve. Returns its address.", PullRequestArgs, True, git_open_pr, prepare_pr),
+    Tool("run_command", "Run commands", "Run one command, such as a test suite, on a copy of a cloned repository or the user's files. Call it alone. Only commands the administrator listed can run, without network access, and changes they make to files are discarded: use write_file to change files. The user must approve each one.", CommandArgs, True, _command, _prepare_command),
     Tool("git_remove", "Remove cloned repositories", "Delete a local cloned repository and all local changes. Requires approval. Does not modify GitHub.", PathArgs, True, _remove_repo),
     Tool("send_message", "Send messages", "Send a message to a destination the administrator configured. The user must approve.", SendArgs, True, _send),
     REMEMBER,

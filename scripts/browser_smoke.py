@@ -14,7 +14,9 @@ from receivers import webhook
 from fake_mcp import serve_mcp
 from fake_oauth import serve_oauth
 from fake_chat import TELEGRAM_TOKEN, serve_chat
+from local_runner import Runner
 PORT = 18098
+PYTHON = Path(sys.executable).name
 URL = f"http://127.0.0.1:{PORT}"
 REAL = os.getenv("MALLARDBOT_E2E_URL")
 SHOTS = os.getenv("MALLARDBOT_E2E_SHOTS")
@@ -159,6 +161,26 @@ def scenario(page, base_url, model, chat, data, clean):
         page.locator('button[data-action="open-work"]').click(); page.locator('button[data-action="start-work"]').click(); expect(page.locator("#message-form textarea")).to_have_value("Work on item #1: Count the ducks\n\nBoth shores")
         send('TOOL work_update {"id":1,"note":"Counted 12","status":"done"}'); expect(last).to_contain_text("[done]")
         nav("work"); expect(page.locator('[data-work="done"]')).to_contain_text("Count the ducks"); ok("work item shared between conversations")
+        # Commands: a stand-in runner process; the container around it is covered by docker_smoke.sh.
+        nav("settings"); panel = page.locator("#commands"); expect(panel.locator("h3 .pill")).to_have_text("Off"); expect(panel.locator(".run-note")).to_have_count(0)
+        panel.locator("[name=enabled]").check(); panel.locator("#c-allowed").fill(PYTHON); panel.locator("button[type=submit]").click(); expect(panel.locator("h3 .pill")).to_have_text("On")
+        page.evaluate("""async()=>{const a=state.agents[0];await api("/api/agents/"+a.id,{method:"PUT",body:JSON.stringify({...a,tools:[...a.tools,"run_command"]})});
+          await api("/api/files",{method:"PUT",body:JSON.stringify({path:"quack.py",content:"import time\\nfor i in range(300):\\n    print('quack', i, flush=True); time.sleep(.1)\\n"})});await refresh();}""")
+        nav("chat"); page.locator('button[data-action="start-agent"]').first.click(); send(f'TOOL run_command {{"command":"{PYTHON} quack.py"}}')
+        card = page.locator(".tool-card").last; expect(card).to_contain_text("Network: none"); expect(card.locator('button[data-action="allow-workspace"]')).to_have_count(0); shot("command-approval")
+        card.locator('button[data-action="approve-call"]').click(); expect(page.locator(".tool-live")).to_contain_text("quack 5"); shot("command-live")
+        page.reload(); page.locator(".chat-link").first.click(); expect(page.locator(".tool-live")).to_contain_text("quack 15")
+        text = page.locator(".tool-live").inner_text().split("\n"); assert text[:3] == ["quack 0", "quack 1", "quack 2"] and len(text) == len(set(text)), text
+        page.locator('button[data-action="stop-call"]').click(); expect(page.locator(".tool-card").last).to_contain_text("Stopped by the user", timeout=12000); expect(last).to_contain_text("RESULTS: Stopped", timeout=12000)
+        nav("settings"); panel.locator("summary").click(); expect(panel).to_contain_text("quack.py"); expect(panel.locator(".listrow .pill").first).to_have_text("Stopped"); shot("command-settings")
+        ok("command approval, live output across a reload, stop, and log")
+        page.evaluate("""()=>api("/api/users",{method:"POST",body:JSON.stringify({username:"workmate",password:"shared-work-1234",role:"member"})})""")
+        nav("work"); page.locator('button[data-action="open-work"]').first.click(); page.locator('#share-form [name=user_id]').select_option(label="workmate"); page.locator("#share-form button").click()
+        expect(page.locator("[data-share]")).to_have_value("edit"); page.locator("[data-share]").select_option("view"); expect(page.locator("#toast")).to_contain_text("Access changed"); shot("work-sharing")
+        mate = page.context.browser.new_context(); other = mate.new_page(); other.goto(URL); other.locator("#username").fill("workmate"); other.locator("#password").fill("shared-work-1234"); other.locator("#auth-form button").click()
+        other.locator('.rail button[data-screen="work"]').click(); expect(other.locator("[data-work]")).to_contain_text("From browserowner"); other.locator('button[data-action="open-work"]').click()
+        expect(other.locator("main")).to_contain_text("View only"); expect(other.locator("#note-form")).to_have_count(0); expect(other.locator('button[data-action="edit-work"]')).to_have_count(0); mate.close()
+        page.locator('button[data-action="unshare-work"]').click(); expect(page.locator("#sharing")).to_contain_text("Only you can see this item"); ok("work item shared for viewing, then private again")
         nav("files"); expect(page.locator(".listrow strong", has_text="notes.txt")).to_be_visible()
         with page.expect_download() as d: page.locator('a[download="notes.txt"]').click()
         assert Path(d.value.path()).read_text() == "<b>duck</b>"
@@ -341,12 +363,12 @@ def scenario(page, base_url, model, chat, data, clean):
 
 def main():
     base_url, model = (REAL, os.getenv("MALLARDBOT_E2E_MODEL", "qwen3:4b")) if REAL else (serve().url, "fake-model")
-    chat = serve_chat()
+    chat, runner = serve_chat(), Runner()
     with tempfile.TemporaryDirectory(prefix="mallardbot-browser-") as data, tempfile.TemporaryDirectory(prefix="mallardbot-browser-") as second:
         clean = f"http://127.0.0.1:{PORT + 1}"  # An unclaimed installation, to restore into.
         other = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(PORT + 1), "--log-level", "warning"], cwd=ROOT, env={**os.environ, "MALLARDBOT_DATA_DIR": second, "DATABASE_URL": "", "MALLARDBOT_TELEGRAM_API": chat.url})
         proc = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(PORT), "--log-level", "warning"],
-            cwd=ROOT, env={**os.environ, "MALLARDBOT_DATA_DIR": data, "DATABASE_URL": "", "MALLARDBOT_TELEGRAM_API": chat.url})
+            cwd=ROOT, env={**os.environ, "MALLARDBOT_DATA_DIR": data, "DATABASE_URL": "", "MALLARDBOT_TELEGRAM_API": chat.url, "MALLARDBOT_RUNNER_SOCKET": runner.socket})
         try:
             for _ in range(100):
                 try: urllib.request.urlopen(URL + "/healthz", timeout=1); break
@@ -362,6 +384,7 @@ def main():
                 ok("no uncaught JS errors. BROWSER_SMOKE_SUCCESS")
                 browser.close()
         finally:
+            runner.close()
             other.terminate(); other.wait(timeout=8)
             proc.terminate()
             try: proc.wait(timeout=8)
