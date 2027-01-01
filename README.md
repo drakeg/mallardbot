@@ -11,7 +11,7 @@ Your agents. Your models. Your control.
 
 **MallardBot** is an independently developed, self-hosted AI agent workspace for people and small teams who want to use their **own models**. Connect any OpenAI-compatible endpoint, including Ollama, LM Studio, vLLM, llama.cpp, or a private inference gateway. Configure private LAN HTTP endpoints (RFC1918) or authenticated HTTPS servers without changing application code.
 
-## What works (v0.6.0 candidate)
+## What works (v0.7.0 candidate)
 
 - Browser-first workspace with configurable branding and responsive design
 - First-run owner setup; no preset admin credentials or setup token
@@ -21,13 +21,15 @@ Your agents. Your models. Your control.
 - Configurable multi-agent profiles with independently selected providers and models
 - Persistent private conversations with per-chat ownership checks and model request routing
 - Streaming responses with stop, retry and regenerate; a response keeps running if you close the tab
-- Agent tools, off by default: current time, list/read/write workspace files, clone GitHub repositories (private ones with your own token) and work with their branches, fetch public web pages
+- Agent tools, off by default: current time, list/read/write workspace files, clone GitHub repositories (private ones with your own token), work on branches, commit, push and open pull requests, fetch public web pages
+- Your own rules for each repository: ask, allow or block file changes, branch switches, commits, pushes, pull requests and removal
+- Shared work items that carry over between your conversations and agents
 - Detailed action previews, per-call or conversation-scoped workspace approvals, recorded in the audit log
 - Schedules: run an agent at set times or intervals, with retries, catch-up after downtime and a run history
 - Handoffs: an agent can pass a conversation to other agents an administrator chose
 - Notifications for failed runs and pending approvals, in the app and through Slack, Discord, email or a webhook
 - Private text-file workspace for each user, and a mobile conversation picker
-- Docker Compose local server, health check, SQLite or PostgreSQL storage, automatic database upgrades, and one-file backup and restore
+- Docker Compose local server, health check, SQLite or PostgreSQL storage, automatic database upgrades, and one-file backup and restore from the browser or the command line
 - MCP tool connections with per-agent grants and approval of every call, using one shared token or each person's own OAuth sign-in
 - Webhook triggers that start an agent, and Telegram and Discord bots that work without a public address
 - Password recovery from the server
@@ -66,16 +68,24 @@ Edit an agent to grant tools. An agent with no grants cannot use any, and the mo
 |---|---|
 | Current time, list files, read files, repository status, changes and branch list | Automatically, once granted |
 | Write files, clone repositories | Approve once or allow granted workspace actions for this conversation |
+| Work items | Automatically, once granted |
+| Commit, push to GitHub, open pull requests | Only after you approve that exact commit, push or pull request |
 | Switch branches, remove repositories, fetch web pages, send messages, save to memory | Only after the chat's user approves that exact call |
 
 - Files live in `/data/workspaces/<user id>`: Ordinary file tools support UTF-8 text up to 1 MB per file. Workspace capacity is 100 MB and 5,000 files per user, including Git metadata. They are not encrypted at rest.
 - **Allow for this chat** approves pending and future granted clone/write actions in that conversation until revoked. It can replace local files; review the exact path, content, and bounded diff before granting. Read/list tools already run without additional approval. Deletes, general web fetches and outbound messages always ask first. Approval scope is not shared across conversations or agent handoffs and is cleared when the agent is edited. Revoke from the chat banner when idle (or stop an active response first).
-- To clone a repository, open Agents → Edit / mascot → Tools, enable **Clone GitHub repositories**, **List workspace files** and **Read workspace files**, and save. Ask the agent to clone a GitHub HTTPS URL, approve the tool call, then inspect the files. Clones are shallow default-branch checkouts under `repositories/owner/repo` in your persistent workspace. Existing folders are never overwritten. Arbitrary hosts, submodules, full history, commits, pushes, and running repository code are not supported. Git metadata is hidden from file tools but included in backups. Enable Remove cloned repositories only if desired; it requires approval and permanently deletes the local clone.
-- **Private repositories:** under **Settings → Your connected accounts**, paste a fine-grained GitHub token with read-only Contents access to the repositories you want. It is encrypted, used only in your own conversations, and tried only after access without it fails. Anything read from a repository goes to the agent's model.
-- **Branch tools:** status, changes and branch list run without asking. Switching branches asks first, downloads the branch if needed, and stops if local changes would be lost. Nothing is ever pushed to GitHub.
+- To clone a repository, open Agents → Edit / mascot → Tools, enable **Clone GitHub repositories**, **List workspace files** and **Read workspace files**, and save. Ask the agent to clone a GitHub HTTPS URL, approve the tool call, then inspect the files. Clones are shallow default-branch checkouts under `repositories/owner/repo` in your persistent workspace. Existing folders are never overwritten. Arbitrary hosts, submodules, full history, and running repository code are not supported. Git metadata is hidden from file tools but included in backups. Enable Remove cloned repositories only if desired; it requires approval and permanently deletes the local clone.
+- **Private repositories:** under **Settings → Your connected accounts**, paste a fine-grained GitHub token for the repositories you want: read-only Contents access to read, or read and write for Contents and Pull requests to publish. It is encrypted, used only in your own conversations, and tried only after access without it fails. Anything read from a repository goes to the agent's model.
+- **Branch tools:** status, changes and branch list run without asking. Switching branches asks first, downloads the branch if needed, and stops if local changes would be lost.
+- **Publishing:** the agent asks separately to commit, push and open a pull request. Each request shows the diff, the commits or the branches. If the repository changes before you approve, nothing happens and the agent must ask again. Pushes are never forced, and never go to the repository's main branch. Commits use your GitHub name once it is connected.
+- **Repository rules:** under **Files → Repositories**, choose what agents may do in each clone. **Ask every time** ignores "Allow for this chat"; **Allow without asking** exists only for file changes and branch switches, and also covers scheduled, webhook and bot runs; **Never** blocks the action. Rules are yours alone and stay if you remove the clone.
 - URL fetching reaches public addresses on ports 80 and 443 only. Private, loopback and cloud-metadata addresses are blocked, and a redirect to another site needs a new approval. It connects directly and does not use an outbound proxy.
 - Granting both file reading and web fetching lets a model put file contents in a URL. Check the full address before approving.
 - A turn stops after 8 model steps. After a server restart, unfinished responses are marked interrupted and pending approvals remain.
+
+## Shared work items
+
+**Work** is one task list for all your conversations and agents. Add items yourself, or grant the work item tools so agents can list, read, add and update them. Each item keeps a history of who did what, with a link to the conversation. **Work on this** opens a new conversation with the item filled in. Nobody else sees your items. Agents change them without asking, so treat their text as you would any agent's answer.
 
 ## Handoffs
 

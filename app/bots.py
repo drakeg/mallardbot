@@ -5,6 +5,7 @@ messages are ignored, because replies there would show one person's private conv
 """
 import asyncio
 import json
+import math
 import os
 import random
 import re
@@ -34,8 +35,22 @@ STRANGERS: dict[tuple, float] = {}
 HELP = "Send a message to talk to your agent.\n/new starts a new conversation.\n/stop stops the current answer.\nApprovals are given in MallardBot, not here."
 PRIVATE = "This assistant is private. To use it, sign in to MallardBot and connect this chat under Settings, Your connected accounts."
 
+MAX_WAIT = 3600
+
 class Fatal(Exception):
     """Trying again will not help until an administrator changes something."""
+
+class Undelivered(ToolError):
+    """rest is the text still to send. wait is how long the service asked us to hold off, in seconds."""
+    def __init__(self, message, rest="", wait=0):
+        super().__init__(message)
+        self.rest, self.wait = rest, wait
+
+def asked_wait(response, data):
+    """Seconds to wait after HTTP 429. Telegram puts them in parameters, Discord at the top level."""
+    value = (data.get("parameters") or {}).get("retry_after", data.get("retry_after")) if isinstance(data, dict) else None
+    try: return min(MAX_WAIT, max(1, math.ceil(float(value or response.headers.get("retry-after") or 5))))
+    except (ValueError, TypeError, OverflowError): return 5
 
 # --- Linking and incoming messages -----------------------------------------
 
@@ -102,10 +117,16 @@ def set_status(bot_id, **values):
 
 # --- Sending ---------------------------------------------------------------
 
+def size(text):
+    """Length as the chat services may count it: an emoji is two units."""
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
 def pieces(text, limit):
-    while len(text) > limit:
-        cut = max(text.rfind("\n", limit // 2, limit), text.rfind(" ", limit // 2, limit))
-        cut = cut if cut > 0 else limit
+    while size(text) > limit:
+        end = limit
+        while size(text[:end]) > limit: end -= (size(text[:end]) - limit + 1) // 2
+        cut = max(text.rfind("\n", end // 2, end), text.rfind(" ", end // 2, end))
+        cut = cut if cut > 0 else end
         yield text[:cut]
         text = text[cut:].lstrip("\n ")
     if text.strip(): yield text
@@ -118,25 +139,36 @@ async def telegram_call(client, token, method, **params):
     try: data = response.json()
     except ValueError: data = {}
     if response.status_code in (401, 404): raise Fatal("Telegram refused the bot token. Copy it again from @BotFather.")
+    if response.status_code == 409 and "webhook" in str(data.get("description", "") if isinstance(data, dict) else "").lower():
+        raise ToolError("This bot is set up to send its messages to a web address. Turn that webhook off where it was set, or use a separate bot.")
+    if response.status_code == 429: raise Undelivered("Telegram asked to slow down", wait=asked_wait(response, data))
     if response.status_code == 409: raise ToolError("Another program is receiving this bot's messages. Stop it, or use a separate bot.")
     if response.status_code != 200 or not isinstance(data, dict) or not data.get("ok"): raise ToolError(f"Telegram answered HTTP {response.status_code}")
     return data.get("result")
 
 async def discord_call(client, token, method, path, **options):
-    response = await client.request(method, DISCORD + path, headers={"Authorization": f"Bot {token}", "User-Agent": "DiscordBot (https://github.com/drakeg/mallardbot, 0.6)"}, **options)
+    response = await client.request(method, DISCORD + path, headers={"Authorization": f"Bot {token}", "User-Agent": "DiscordBot (https://github.com/drakeg/mallardbot, 0.7)"}, **options)
+    if response.status_code == 429:
+        try: data = response.json()
+        except ValueError: data = {}
+        raise Undelivered("Discord asked to slow down", wait=asked_wait(response, data))
     if response.status_code == 401: raise Fatal("Discord refused the bot token. Copy it again from the Developer Portal.")
     if not response.is_success: raise ToolError(f"Discord answered HTTP {response.status_code}")
     return response.json()
 
 async def send(kind, token, address, text):
     """Plain text only. Link previews are off: fetching one would send the link's contents to another server."""
+    parts, sent = list(pieces(text, MESSAGE_LIMIT[kind])), 0
+    def stopped(message, wait=0): return Undelivered(message, "\n".join(parts[sent:]), wait)
     try:
         async with web() as client:
-            for piece in pieces(text, MESSAGE_LIMIT[kind]):
+            for piece in parts:
                 if kind == "telegram": await telegram_call(client, token, "sendMessage", chat_id=address, text=piece, link_preview_options={"is_disabled": True})
                 else: await discord_call(client, token, "POST", f"/channels/{address}/messages", json={"content": piece, "flags": 4, "allowed_mentions": {"parse": []}})
-    except (httpx.HTTPError, ValueError): raise ToolError(f"Could not reach {KINDS[kind]}")
-    except Fatal as exc: raise ToolError(str(exc))
+                sent += 1
+    except (httpx.HTTPError, ValueError): raise stopped(f"Could not reach {KINDS[kind]}")
+    except Undelivered as exc: raise stopped(str(exc), exc.wait)
+    except (Fatal, ToolError) as exc: raise stopped(str(exc))
 
 async def deliver():
     with SessionLocal() as db:
@@ -149,7 +181,8 @@ async def deliver():
             else: await send(bot.kind, secret(bot), link.address, event.answer)
         except ToolError as exc:
             attempts = event.reply_attempts + 1
-            values = {"reply": "failed" if attempts >= 3 else "pending", "reply_attempts": attempts, "next_attempt_at": now() + timedelta(seconds=15 * attempts), "error": event.error or str(exc)}
+            values = {"reply": "failed" if attempts >= 3 else "pending", "reply_attempts": attempts, "next_attempt_at": now() + timedelta(seconds=max(15 * attempts, getattr(exc, "wait", 0))), "error": event.error or str(exc)}
+            if getattr(exc, "rest", ""): values["answer"] = exc.rest  # Parts that arrived are not sent again.
         with SessionLocal() as db:  # Not if a newer answer replaced this one meanwhile.
             db.execute(update(InboundEvent).where(InboundEvent.id == event.id, InboundEvent.answer == event.answer).values(**values))
             db.commit()
@@ -171,6 +204,9 @@ async def run_telegram(bot_id, token):
         while True:
             with SessionLocal() as db: cursor = db.get(Bot, bot_id).cursor
             updates = await telegram_call(client, token, "getUpdates", timeout=LONG_POLL, allowed_updates=["message"], **({"offset": int(cursor)} if cursor else {}))
+            # An empty answer means everything older is confirmed. After a quiet week Telegram restarts its
+            # numbering at random, so an old position could hide new messages.
+            if cursor and not updates: set_status(bot_id, cursor="")
             for item in updates:
                 message = item.get("message") or {}
                 chat, sender = message.get("chat") or {}, message.get("from") or {}
@@ -238,19 +274,19 @@ async def run_discord(bot_id, token):
 async def keep(bot_id, kind, token):
     delay = 5
     while True:
-        began = time.monotonic()
+        began, wait = time.monotonic(), 0
         try:
             await (run_telegram if kind == "telegram" else run_discord)(bot_id, token)
         except Fatal as exc:
             return set_status(bot_id, status="error", error=str(exc))
-        except ToolError as exc: problem = str(exc)
+        except ToolError as exc: problem, wait = str(exc), getattr(exc, "wait", 0)
         except (httpx.HTTPError, OSError, websockets.WebSocketException, TimeoutError): problem = f"Could not reach {KINDS[kind]}"
         except Exception as exc:  # Class name only: the text could contain the token.
             print(f"bot {bot_id} failed: {type(exc).__name__}", flush=True)
             problem = f"Unexpected answer from {KINDS[kind]}"
         set_status(bot_id, status="error", error=f"{problem.rstrip('.')}. Trying again.")
         delay = 5 if time.monotonic() - began > 60 else min(delay * 2, 120)
-        await asyncio.sleep(delay)
+        await asyncio.sleep(max(delay, wait))
 
 async def loop():
     """Keep one connection per active bot, following changes made in Settings."""
@@ -270,3 +306,4 @@ async def loop():
             await asyncio.sleep(1)
     finally:
         for _, task in tasks.values(): task.cancel()
+        if tasks: await asyncio.wait([task for _, task in tasks.values()])

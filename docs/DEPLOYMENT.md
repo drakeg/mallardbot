@@ -82,6 +82,12 @@ docker compose exec -T mallardbot python -m app.backup verify - < mallardbot-bac
 
 A backup holds the database, the encryption key and all workspace files. It works while the app is running and does not include sign-in sessions. **Anyone with the file can read everything in it, including provider API keys.**
 
+### From the browser
+
+The owner can do both under **Settings → Backup and restore**. To move to another computer, open the new installation and choose **Restore a backup** on its first-run page instead of creating an account. Restoring over an installation in use replaces everything, signs everyone out, and first saves the present state in `backups/` in the data directory. The last three are kept and can be downloaded from the same panel. Uploads are limited to 2 GB and the file is checked completely before anything changes.
+
+### From the command line
+
 Restore into a new, empty installation; one that already has accounts, a key or files is refused. Stop the app first:
 
 ```bash

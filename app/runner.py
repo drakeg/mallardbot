@@ -10,10 +10,10 @@ import re
 import httpx
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
-from . import connectors, mcp, oauth
+from . import connectors, mcp, oauth, rules, work
 from .db import SessionLocal, LOCK_BOOTSTRAP, exclusive, Agent, AgentMemory, AgentHandoff, AgentTool, Audit, Chat, Message, Provider, Run, ToolCall, User
 from .security import decrypt
-from .tools import HAND_OFF, MAX_RESULT_CHARS, REGISTRY, REMEMBER, ToolError, WORKSPACE_AUTO_TOOLS
+from .tools import HAND_OFF, MAX_RESULT_CHARS, REGISTRY, REMEMBER, ToolError, WORK_TOOLS, WORKSPACE_AUTO_TOOLS
 
 MAX_STEPS = 8
 MAX_ACTIVE_RUNS = 4
@@ -29,6 +29,7 @@ MAX_MEMORY_CHARS = 8000
 # How long to wait for the next piece of an answer. Large local models can take minutes to load.
 MODEL_TIMEOUT = min(3600, max(1, int(os.getenv("MALLARDBOT_MODEL_TIMEOUT") or 300)))
 TIMEOUT = httpx.Timeout(MODEL_TIMEOUT, connect=10)
+BLOCKED = "The user's rules for this repository do not allow this. Do not look for another way to do it."
 OPEN_CALLS = ("pending", "approved", "executing")
 HANDLES: dict[int, "Handle"] = {}
 
@@ -233,6 +234,22 @@ def _remember(handle, args):
         db.commit()
     return "Saved to memory. It applies from the next message."
 
+def _work(handle, tool, args):
+    with SessionLocal() as db:
+        exclusive(db, LOCK_BOOTSTRAP)
+        result = work.run_tool(db, handle.user_id, handle.chat_id, _agent_name(db, handle), tool.name, args)
+        db.commit()
+    return result
+
+async def _carry_out(handle, tool, args, binding):
+    if tool is HAND_OFF: return _hand_off(handle, args)
+    if tool is REMEMBER: return _remember(handle, args)
+    if tool in WORK_TOOLS: return _work(handle, tool, args)
+    if not getattr(tool, "prepare", None): return await tool.run(handle.user_id, args)
+    prepared = await tool.prepare(handle.user_id, args)
+    if prepared.fingerprint != binding: raise ToolError("Nothing was done: the repository changed after you were asked. Request it again to review the new state.")
+    return await tool.run(handle.user_id, args, prepared)
+
 def call_ref(call_id):
     return f"call{call_id:05d}"  # Nine alphanumerics: the strictest format among common servers.
 
@@ -267,7 +284,7 @@ async def _loop(handle):
         if not handle.text and not calls:
             raise RunError("The model returned its reasoning but no answer. Retry, or raise its output or context limit on the model server."
                 if "reasoning_only" in handle.quirks else "The model returned an empty response.", retry=True)
-        waiting = _save_step(handle, calls)
+        waiting = _save_step(handle, calls, await _prepare(handle, calls))
         handle.emit("step")
         if not calls:
             return "completed"
@@ -378,7 +395,31 @@ async def _parse(handle, response):
             take(choice.get("delta") or choice.get("message") or {})
     return calls
 
-def _save_step(handle, calls):
+def _blocked(db, handle, tool, args):
+    return tool.needs_approval and rules.decide(db, db.get(Chat, handle.chat_id), tool.name, args) == "block"
+
+async def _prepare(handle, calls):
+    """{position: Prepared or ToolError} for calls whose approval covers an exact result. Nothing is changed yet."""
+    found = {}
+    for i, item in enumerate(calls):
+        with SessionLocal() as db:
+            tool = _granted(db, db.get(Chat, handle.chat_id).agent_id).get(item["name"], (None,))[0]
+            if not getattr(tool, "prepare", None): continue
+            try: raw = json.loads(item["args"] or "{}")
+            except ValueError: continue
+            args = tool.validate(raw)
+            if args is None or _blocked(db, handle, tool, raw): continue
+        if len(calls) > 1:
+            found[i] = ToolError(f"Call {tool.name} by itself, after other tools have finished.")
+            continue
+        try: found[i] = await tool.prepare(handle.user_id, args)
+        except ToolError as exc: found[i] = exc
+        except (OSError, ValueError) as exc:
+            print(f"tool {tool.name} could not prepare: {type(exc).__name__}", flush=True)
+            found[i] = ToolError("The repository could not be read.")
+    return found
+
+def _save_step(handle, calls, prepared):
     """Store the assistant message and its calls. Returns True if any call needs the user."""
     waiting = False
     with SessionLocal() as db:
@@ -387,7 +428,7 @@ def _save_step(handle, calls):
         db.flush()
         chat = db.get(Chat, handle.chat_id)
         granted = _granted(db, chat.agent_id)
-        for item in calls:
+        for position, item in enumerate(calls):
             call = ToolCall(run_id=handle.run_id, chat_id=handle.chat_id, message_id=message.id, tool=item["name"] or "unknown", arguments="{}")
             tool, choices = granted.get(item["name"], (None, ()))
             try:
@@ -404,11 +445,16 @@ def _save_step(handle, calls):
                 call.status, call.result = "error", f"Choose one of: {', '.join(choices)}"
             elif tool is HAND_OFF and len(calls) > 1:
                 call.status, call.result = "error", "Call hand_off by itself, after other tools have finished."
+            elif _blocked(db, handle, tool, arguments):
+                call.status, call.result = "denied", BLOCKED
+            elif isinstance(prepared.get(position), ToolError):
+                call.status, call.result = "error", str(prepared[position])
             elif isinstance(tool, mcp.McpTool) and oauth.uses_oauth(tool.server) and not oauth.connected(db, tool.server, handle.user_id):
                 call.label, call.status, call.result = tool.label, "error", oauth.sign_in_message(tool.server)  # Asking for approval first would be pointless.
             else:
                 call.label, call.binding = (tool.label, tool.binding) if isinstance(tool, mcp.McpTool) else ("", "")
-                call.scope_approved = tool.needs_approval and tool.name in scoped_tools(chat)
+                if position in prepared: call.binding, call.preview = prepared[position].fingerprint, prepared[position].preview
+                call.scope_approved = tool.needs_approval and rules.decide(db, chat, tool.name, arguments) == "auto"
                 call.status = "pending" if tool.needs_approval and not call.scope_approved else "approved"
                 waiting = waiting or call.status == "pending"
             db.add(call)
@@ -428,17 +474,20 @@ async def _run_approved(handle):
             chat = db.get(Chat, handle.chat_id)
             tool = _granted(db, chat.agent_id).get(call.tool, (None,))[0]
             args = tool.validate(json.loads(call.arguments)) if tool else None
-            if call.binding != getattr(tool, "binding", ""):  # The MCP tool changed after the user was asked.
+            refusal = "The tool grant or workspace approval is no longer active."
+            if call.binding != getattr(tool, "binding", "") and not getattr(tool, "prepare", None):  # The MCP tool changed after the user was asked.
                 args = None
-            if call.scope_approved and call.tool not in scoped_tools(chat):
-                args = None
+            if args is not None and tool.needs_approval:
+                verdict = rules.decide(db, chat, call.tool, json.loads(call.arguments))
+                if verdict == "block": args, refusal = None, BLOCKED
+                elif call.scope_approved and verdict != "auto": args = None
             call.status = "executing"
             db.commit()
         handle.emit("step")
-        status, result = "denied", "The tool grant or workspace approval is no longer active."
+        status, result = "denied", refusal
         if args is not None:
             try:
-                status, result = "done", _hand_off(handle, args) if tool is HAND_OFF else _remember(handle, args) if tool is REMEMBER else await tool.run(handle.user_id, args)
+                status, result = "done", await _carry_out(handle, tool, args, call.binding)
             except ToolError as exc:
                 status, result = "error", str(exc)
             except Exception as exc:

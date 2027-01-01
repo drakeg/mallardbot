@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import secrets
+import threading
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
@@ -20,8 +21,8 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select, func, delete, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from .db import SessionLocal, LOCK_BOOTSTRAP, exclusive, migrate, User, LoginSession, Provider, Agent, AgentMemory, Chat, Message, Setting, Audit, AgentTool, Run, ToolCall, Schedule, ScheduleJob, AgentHandoff, AgentMcpTool, Connector, McpServer, McpAccount, GitAccount, Trigger, Bot, BotLink, InboundEvent, Notification, NotifyPref, now
-from . import bots, connectors, github, inbound, mcp, oauth, providers, runner, scheduler, tools
+from .db import DATA_DIR, SessionLocal, engine, LOCK_BOOTSTRAP, exclusive, migrate, User, LoginSession, Provider, Agent, AgentMemory, Chat, Message, Setting, Audit, AgentTool, Run, ToolCall, Schedule, ScheduleJob, AgentHandoff, AgentMcpTool, Connector, McpServer, McpAccount, GitAccount, Trigger, Bot, BotLink, InboundEvent, Notification, NotifyPref, RepoRule, WorkItem, WorkNote, now
+from . import backup, bots, connectors, github, inbound, mcp, oauth, providers, rules, runner, scheduler, tools, work
 from .proxy import EdgeConfig, EdgeMiddleware
 from .security import decrypt, encrypt, hash_password, valid_password, new_session, token_hash
 
@@ -36,17 +37,39 @@ class HideSecrets(logging.Filter):
         return True
 logging.getLogger("uvicorn.access").addFilter(HideSecrets())
 
+class Gate:
+    """Counts requests that use the database, and turns new ones away while a restore replaces it."""
+    def __init__(self):
+        self.lock, self.active, self.closed = threading.Lock(), 0, False
+    def enter(self):
+        with self.lock:
+            if self.closed: return False
+            self.active += 1
+            return True
+    def leave(self):
+        with self.lock: self.active -= 1
+GATE = Gate()
+BACKGROUND = []
+
+def start_background():
+    BACKGROUND[:] = [asyncio.create_task(job()) for job in (scheduler.loop, scheduler.deliver_loop, inbound.loop, inbound.reply_loop, bots.loop)]
+
+async def stop_background():
+    for task in BACKGROUND: task.cancel()
+    if BACKGROUND: await asyncio.wait(BACKGROUND)
+    BACKGROUND.clear()
+
 @asynccontextmanager
 async def lifespan(_):
+    backup.clean_up()
     migrate()
     runner.recover()
-    background = [asyncio.create_task(scheduler.loop()), asyncio.create_task(scheduler.deliver_loop()),
-        asyncio.create_task(inbound.loop()), asyncio.create_task(inbound.reply_loop()), asyncio.create_task(bots.loop())]
+    start_background()
     yield
-    for task in background: task.cancel()
+    await stop_background()
     await runner.shutdown()
 
-app = FastAPI(title="MallardBot", version="0.6.0", lifespan=lifespan, docs_url=None, redoc_url=None)
+app = FastAPI(title="MallardBot", version="0.7.0", lifespan=lifespan, docs_url=None, redoc_url=None)
 app.add_middleware(EdgeMiddleware, config=EDGE)
 STATIC = os.path.join(os.path.dirname(__file__), "..", "static")
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -185,6 +208,35 @@ class NotifyPayload(BaseModel):
 class ReadPayload(BaseModel):
     ids: list[int] | None = Field(default=None, max_length=200)  # None marks everything read
 
+class RulesPayload(BaseModel):
+    """Only the actions named are changed."""
+    rules: dict[str, str] = Field(max_length=len(rules.CHOICES))
+
+    @model_validator(mode="after")
+    def check_rules(self):
+        if any(value not in rules.CHOICES.get(action, ()) for action, value in self.rules.items()): raise ValueError("Unknown repository rule")
+        return self
+
+class WorkPayload(BaseModel):
+    title: str = Field(min_length=1, max_length=200, pattern=r"\S")
+    details: str = Field(default="", max_length=8000)
+    status: str = Field(default="open", pattern=f"^({'|'.join(work.STATUSES)})$")
+    agent_id: int | None = None
+    version: int | None = None  # Required when updating: the version the editor was showing.
+
+class NotePayload(BaseModel):
+    content: str = Field(min_length=1, max_length=4000, pattern=r"\S")
+
+class BackupPayload(BaseModel):
+    """name picks a copy saved before a restore; empty makes a new backup."""
+    password: str = Field(max_length=200)
+    name: str = Field(default="", max_length=80)
+
+class RestorePayload(BaseModel):
+    """The password is that of the signed-in owner, and is only needed when this installation is in use."""
+    upload: str = Field(max_length=100)
+    password: str = Field(default="", max_length=200)
+
 class SettingsPayload(BaseModel):
     site_name: str = Field(min_length=2, max_length=80)
     accent_color: str = Field(pattern=r"^#[0-9a-fA-F]{6}$")
@@ -201,8 +253,11 @@ class ChangePassword(BaseModel):
     new_password: str = Field(min_length=12, max_length=200)
 
 def db_session():
-    with SessionLocal() as db:
-        yield db
+    if not GATE.enter(): fail(503, "A backup is being restored. Try again in a minute.")
+    try:
+        with SessionLocal() as db:
+            yield db
+    finally: GATE.leave()
 
 def audit(db, actor, action, details=""):
     db.add(Audit(actor_id=actor, action=action, details=details[:1000]))
@@ -563,8 +618,10 @@ def own_chat(db, chat_id, user_id):
 def last_run(db, chat_id):
     return db.scalar(select(Run).where(Run.chat_id == chat_id).order_by(Run.id.desc()).limit(1))
 
-def call_json(t, user_id, git_login=""):
+def call_json(t, user_id, git_login="", always=()):
+    """always holds the repositories whose files may only be changed one approval at a time."""
     arguments = json.loads(t.arguments)
+    asks = ("write_file",) if rules.repo_of(str(arguments.get("path", ""))) in always else ()
     note, preview = "", ""
     if t.tool == "write_file":
         note = "Create or replace a text file in your private workspace."
@@ -592,24 +649,28 @@ def call_json(t, user_id, git_login=""):
         except (tools.ToolError, KeyError, TypeError):
             note += " Invalid or unsupported repository URL."
     if t.tool == "git_switch": note = "Changes which branch is checked out in this local clone, downloading it from GitHub if needed. Git stops if local changes would be lost. GitHub itself is not changed."
+    if t.tool == "git_commit": note = "Commits exactly the changes below to the branch shown, in your workspace only. GitHub is not changed."
+    if t.tool == "git_push": note = "Sends exactly the commits below to GitHub, where people with access to the repository can see them. Never overwrites work that is already there."
+    if t.tool == "git_open_pr": note = f"Opens a pull request on GitHub as {git_login or 'you'}. Nothing is merged, but it can start automated checks and notify people."
     if t.tool == "git_remove": note = "Permanently deletes this local clone and any local changes. The remote repository is unchanged."
     if t.tool == "fetch_url": note = "Makes an external web request to the exact URL shown. Review the URL for sensitive information."
     if t.tool == "send_message": note = "Sends the exact subject and message below to the configured external destination. This cannot be undone."
     if t.tool == "read_file": note = "Reads a text file from your private workspace; does not modify it."
     if t.tool == "list_files": note = "Lists files in your private workspace; does not modify them."
     if t.tool == "remember": note = "Adds this line to your private memory for this agent, which is sent to its model in future chats. You can edit or delete it under Agents, Memory."
-    if t.binding: note = "Runs on the external MCP server named above, which receives exactly these arguments. MallardBot cannot undo what happens there. Your approval covers this one call."
+    if t.label: note = "Runs on the external MCP server named above, which receives exactly these arguments. MallardBot cannot undo what happens there. Your approval covers this one call."
     return {"id": t.id, "label": t.label, "tool": t.tool, "arguments": arguments, "status": t.status, "result": t.result,
-            "note": note, "preview": preview, "scope_approved": t.scope_approved,
-            "can_allow_workspace": t.tool in tools.WORKSPACE_AUTO_TOOLS}
+            "note": note, "preview": t.preview or preview, "scope_approved": t.scope_approved,
+            "can_allow_workspace": t.tool in tools.WORKSPACE_AUTO_TOOLS and t.tool not in asks}
 
 @app.get("/api/chats/{chat_id}")
 def read_chat(chat_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
     c = own_chat(db, chat_id, auth[0].id)
     messages = db.scalars(select(Message).where(Message.chat_id == c.id).order_by(Message.id)).all()
     calls, git = defaultdict(list), db.get(GitAccount, auth[0].id)
+    always = set(db.scalars(select(RepoRule.repo).where(RepoRule.user_id == auth[0].id, RepoRule.action == "write", RepoRule.rule.in_(("always", "block")))))
     for t in db.scalars(select(ToolCall).where(ToolCall.chat_id == c.id).order_by(ToolCall.id)):
-        calls[t.message_id].append(call_json(t, auth[0].id, git.login if git else ""))
+        calls[t.message_id].append(call_json(t, auth[0].id, git.login if git else "", always))
     run = last_run(db, c.id)
     return {"id": c.id, "title": c.title, "agent_id": c.agent_id,
             "workspace_auto_tools": sorted(runner.scoped_tools(c)),
@@ -684,10 +745,14 @@ async def decide_tool_call(call_id: int, payload: DecisionPayload, auth=Depends(
         run = last_run(db, c.id)
         if not run or run.id != call.run_id or run.status != "awaiting_approval":
             fail(409, "This conversation is not waiting for approval")
-        c.workspace_auto_tools = ",".join(sorted(allowed))
+        before, c.workspace_auto_tools = c.workspace_auto_tools, ",".join(sorted(allowed))
+        def covered(item): return rules.decide(db, c, item.tool, json.loads(item.arguments)) == "auto"
+        if not covered(call):
+            c.workspace_auto_tools = before
+            fail(422, "Your rules for this repository ask every time. Choose Allow once.")
         # Approve all eligible pending requests from this run, not other action types.
         pending = db.scalars(select(ToolCall).where(ToolCall.run_id == run.id, ToolCall.status == "pending", ToolCall.tool.in_(allowed))).all()
-        for item in pending:
+        for item in filter(covered, pending):
             item.status, item.scope_approved = "approved", True
             audit(db, auth[0].id, "tool.scope_approved", f"{item.tool} call={item.id} chat={c.id}")
         audit(db, auth[0].id, "chat.workspace_allowed", f"chat={c.id} tools={c.workspace_auto_tools}")
@@ -749,6 +814,203 @@ def put_file(payload: FilePayload, auth=Depends(current_auth)):
 def remove_file(path: str, auth=Depends(current_auth)):
     file_action(tools.delete_file, auth[0].id, path)
     return {"ok": True}
+
+# --- Repositories and their rules --------------------------------------------
+
+def cloned(user_id):
+    root = tools.workspace(user_id) / "repositories"
+    return sorted(f"{p.parent.parent.name}/{p.parent.name}".lower() for p in root.glob("*/*/.git") if p.is_dir()) if root.is_dir() else []
+
+@app.get("/api/repositories")
+def get_repositories(auth=Depends(current_auth), db: Session = Depends(db_session)):
+    """Cloned repositories, and removed ones that still have rules."""
+    here = cloned(auth[0].id)
+    ruled = db.scalars(select(RepoRule.repo).where(RepoRule.user_id == auth[0].id)).all()
+    return [{"repo": r, "cloned": r in here, "rules": rules.rules(db, auth[0].id, r)} for r in sorted({*here, *ruled})]
+
+@app.put("/api/repositories/{owner}/{name}/rules")
+def set_repository_rules(owner: str, name: str, payload: RulesPayload, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    user_id, repo = auth[0].id, f"{owner}/{name}".lower()
+    exclusive(db, LOCK_BOOTSTRAP)
+    if repo not in cloned(user_id) and not db.scalar(select(RepoRule.repo).where(RepoRule.user_id == user_id, RepoRule.repo == repo).limit(1)): fail(404, "Repository not found")
+    for action, rule in payload.rules.items():
+        db.execute(delete(RepoRule).where(RepoRule.user_id == user_id, RepoRule.repo == repo, RepoRule.action == action))
+        if rule != "ask": db.add(RepoRule(user_id=user_id, repo=repo, action=action, rule=rule))
+    audit(db, user_id, "repository.rules", f"repo={repo} " + " ".join(f"{a}={r}" for a, r in sorted(payload.rules.items()))); db.commit()
+    return {"repo": repo, "cloned": repo in cloned(user_id), "rules": rules.rules(db, user_id, repo)}
+
+# --- Shared work items ------------------------------------------------------
+
+def work_json(item): return {"id": item.id, "title": item.title, "details": item.details, "status": item.status, "agent_id": item.agent_id, "version": item.version, "updated_at": utc(item.updated_at)}
+
+def work_detail(db, item):
+    return {**work_json(item), "notes": [{"id": n.id, "content": n.content, "agent_name": n.agent_name, "chat_id": n.chat_id, "created_at": utc(n.created_at)} for n in work.notes(db, item, work.MAX_NOTES)]}
+
+def own_work(db, item_id, user_id):
+    try: return work.own(db, user_id, item_id)
+    except tools.ToolError: fail(404, "Work item not found")
+
+@app.get("/api/work")
+def get_work(auth=Depends(current_auth), db: Session = Depends(db_session)):
+    return [work_json(i) for i in work.ordered(db, auth[0].id)]
+
+@app.get("/api/work/{item_id}")
+def read_work(item_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    return work_detail(db, own_work(db, item_id, auth[0].id))
+
+@app.post("/api/work", status_code=201)
+def create_work(payload: WorkPayload, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    exclusive(db, LOCK_BOOTSTRAP)
+    if payload.agent_id and not db.get(Agent, payload.agent_id): fail(422, "Unknown agent")
+    try: item = work.create(db, auth[0].id, payload.title, payload.details, payload.agent_id)
+    except tools.ToolError as exc: fail(409, str(exc))
+    item.status = payload.status
+    audit(db, auth[0].id, "work.added", f"item={item.id}"); db.commit()
+    return work_detail(db, item)
+
+@app.put("/api/work/{item_id}")
+def update_work(item_id: int, payload: WorkPayload, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    exclusive(db, LOCK_BOOTSTRAP)
+    item = own_work(db, item_id, auth[0].id)
+    if payload.version != item.version: fail(409, "This item changed while you were editing. Copy your text, reopen it and try again.")
+    if payload.agent_id and not db.get(Agent, payload.agent_id): fail(422, "Unknown agent")
+    work.change(item, title=payload.title.strip(), details=payload.details.strip(), status=payload.status, agent_id=payload.agent_id)
+    audit(db, auth[0].id, "work.updated", f"item={item.id} status={item.status}"); db.commit()
+    return work_detail(db, item)
+
+@app.post("/api/work/{item_id}/notes", status_code=201)
+def note_work(item_id: int, payload: NotePayload, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    exclusive(db, LOCK_BOOTSTRAP)
+    item = own_work(db, item_id, auth[0].id)
+    try: work.add_note(db, item, payload.content.strip())
+    except tools.ToolError as exc: fail(409, str(exc))
+    item.updated_at = now(); db.commit()
+    return work_detail(db, item)
+
+@app.delete("/api/work/{item_id}")
+def delete_work(item_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    db.delete(own_work(db, item_id, auth[0].id))
+    audit(db, auth[0].id, "work.deleted", f"item={item_id}"); db.commit()
+    return {"ok": True}
+
+# --- Backup and restore ------------------------------------------------------
+
+MAX_UPLOAD = 2_000_000_000
+UPLOAD_SECONDS = 1800
+UPLOADS: dict[str, tuple] = {}  # One checked backup at a time: {id: (file, user id or None, expires)}
+BACKUP_BUSY, UPLOAD_LOCK = threading.Lock(), asyncio.Lock()
+
+def confirm_password(user, password):
+    """Sensitive owner actions ask again, with the same limit as signing in."""
+    bucket, cutoff = ATTEMPTS[f"user:{user.id}"], time.monotonic() - 300
+    while bucket and bucket[0] < cutoff: bucket.popleft()
+    if len(bucket) >= 10: fail(429, "Too many attempts. Try again in five minutes.")
+    if not valid_password(password, user.password_hash):
+        bucket.append(time.monotonic())
+        fail(403, "That password is not correct")
+    bucket.clear()
+
+def restore_user(request: Request, db: Session = Depends(db_session)):
+    """The signed-in owner. None on an installation nobody has claimed, which anyone who can reach it could claim anyway."""
+    if db.scalar(select(func.count(User.id))) == 0: return None
+    return owner_only(current_auth(request, db))[0]
+
+@app.get("/api/backups")
+def get_backups(auth=Depends(owner_only)):
+    return [{"name": p.name, "size": p.stat().st_size} for p in backup.saved_copies()]
+
+@app.post("/api/backup")
+def download_backup(payload: BackupPayload, auth=Depends(owner_only), db: Session = Depends(db_session)):
+    """The whole installation, including the encryption key, as the command line makes it."""
+    confirm_password(auth[0], payload.password)
+    headers = {"Cache-Control": "no-store"}
+    if payload.name:
+        path = next((p for p in backup.saved_copies() if p.name == payload.name), None)
+        if not path: fail(404, "That copy no longer exists")
+        audit(db, auth[0].id, "backup.downloaded", path.name); db.commit()
+        return FileResponse(path, media_type="application/gzip", filename=path.name, headers=headers)
+    if not BACKUP_BUSY.acquire(blocking=False): fail(409, "Another backup is being made. Try again shortly.")
+    path = DATA_DIR / f".backup-{secrets.token_hex(8)}"
+    try:
+        audit(db, auth[0].id, "backup.downloaded"); db.commit()
+        backup.create_file(path)
+        made = open(path, "rb")
+    except (backup.BackupError, OSError) as exc:
+        fail(500, str(exc) if isinstance(exc, backup.BackupError) else "The backup could not be written. Check the free space on the server.")
+    finally:
+        path.unlink(missing_ok=True)  # The open file stays readable, and nothing is left behind if the download is cut off.
+        BACKUP_BUSY.release()
+    def chunks():
+        with made:
+            while chunk := made.read(1 << 18): yield chunk
+    return StreamingResponse(chunks(), media_type="application/gzip", headers={**headers, "Content-Length": str(os.fstat(made.fileno()).st_size),
+        "Content-Disposition": f'attachment; filename="mallardbot-backup-{backup.stamp()}.tar.gz"'})
+
+def drop_uploads():
+    for path, _, _ in UPLOADS.values(): path.unlink(missing_ok=True)
+    UPLOADS.clear()
+
+@app.post("/api/restore/check")
+async def check_restore(request: Request, user=Depends(restore_user), db: Session = Depends(db_session)):
+    """Receive a backup file as the request body and check all of it. Nothing is replaced yet."""
+    # This type makes browsers refuse the request from other sites, also before there is a session to protect.
+    if request.headers.get("content-type", "").split(";")[0].strip() != "application/gzip": fail(415, "Send the backup file as application/gzip")
+    user_id = user.id if user else None
+    db.rollback()
+    if UPLOAD_LOCK.locked(): fail(409, "Another backup is being checked. Try again shortly.")
+    async with UPLOAD_LOCK:
+        drop_uploads()
+        name = secrets.token_urlsafe(24)
+        path, size = DATA_DIR / f".upload-{secrets.token_hex(8)}", 0
+        try:
+            with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > MAX_UPLOAD: fail(413, "This file is too large. Use the restore command on the server.")
+                    if backup.shutil.disk_usage(DATA_DIR).free < backup.MIN_FREE: fail(507, "There is not enough free disk space on the server.")
+                    out.write(chunk)
+            manifest = await asyncio.to_thread(backup.check_file, path)
+        except BaseException as exc:
+            path.unlink(missing_ok=True)
+            if isinstance(exc, (backup.BackupError, OSError)): fail(422, str(exc) if isinstance(exc, backup.BackupError) else "The file could not be read")
+            raise
+        UPLOADS[name] = (path, user_id, time.monotonic() + UPLOAD_SECONDS)
+    return {"upload": name, "created_at": manifest["created_at"], "accounts": manifest["rows"].get("users", 0), "conversations": manifest["rows"].get("chats", 0),
+            "files": sum(n.startswith("workspaces/") for n in manifest["files"])}
+
+@app.post("/api/restore")
+async def restore_backup(payload: RestorePayload, user=Depends(restore_user), db: Session = Depends(db_session)):
+    """Replace everything with a checked backup. Everyone is signed out, and a copy of the present state is saved first."""
+    user_id = user.id if user else None
+    if user: confirm_password(user, payload.password)
+    path, owner, expires = UPLOADS.get(payload.upload, (None, None, 0))
+    if not path or owner != user_id or expires < time.monotonic(): fail(404, "Choose the backup file again")
+    if GATE.closed: fail(409, "A backup is already being restored")
+    db.close()
+    GATE.closed, saved = True, ""
+    try:
+        await stop_background()
+        await runner.shutdown()
+        for _ in range(150):  # Let other requests finish. One of the active ones is this.
+            if GATE.active <= 1: break
+            await asyncio.sleep(.1)
+        else: fail(409, "The server is busy. Nothing was changed. Try again in a minute.")
+        with open(path, "rb") as source:
+            if user_id: saved = await asyncio.to_thread(backup.save_copy)
+            await asyncio.to_thread(backup.restore, source, bool(user_id))
+        engine.dispose()
+        for memory in (bots.CODES, bots.STRANGERS, oauth.PENDING, ATTEMPTS): memory.clear()
+        runner.recover()
+        with SessionLocal() as fresh:
+            audit(fresh, None, "backup.restored", f"previous={saved}"); fresh.commit()
+        drop_uploads()
+    except (backup.BackupError, RuntimeError, OSError) as exc:
+        print(f"restore failed: {type(exc).__name__}", flush=True)
+        fail(422, f"Nothing was changed. {exc}" if isinstance(exc, (backup.BackupError, RuntimeError)) else "Nothing was changed. The server could not write the files.")
+    finally:
+        GATE.closed = False
+        start_background()
+    return {"ok": True, "saved": saved}
 
 def utc(value):
     return value.isoformat(timespec="seconds") + "Z" if value else None

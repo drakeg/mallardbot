@@ -154,6 +154,7 @@ class ToolCall(Base):
     label: Mapped[str] = mapped_column(String(250), default="", server_default="")  # MCP calls: server and tool name at the time.
     binding: Mapped[str] = mapped_column(String(64), default="", server_default="")
     scope_approved: Mapped[bool] = mapped_column(Boolean(), default=False, server_default=false())
+    preview: Mapped[str] = mapped_column(Text(), default="", server_default="")  # What the user was shown, for calls that binding ties to it.
     status: Mapped[str] = mapped_column(String(16), default="pending")
     result: Mapped[str] = mapped_column(Text(), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(), default=now)
@@ -248,6 +249,37 @@ class GitAccount(Base):
     login: Mapped[str] = mapped_column(String(100))
     encrypted_secret: Mapped[str] = mapped_column(Text())
     updated_at: Mapped[datetime] = mapped_column(DateTime(), default=now)
+
+class RepoRule(Base):
+    """One person's choice for one action in one repository. No row means the usual approval. See app/rules.py."""
+    __tablename__ = "repo_rules"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    repo: Mapped[str] = mapped_column(String(210), primary_key=True)  # owner/name in lower case
+    action: Mapped[str] = mapped_column(String(20), primary_key=True)
+    rule: Mapped[str] = mapped_column(String(10))
+
+class WorkItem(Base):
+    """A task one person's agents share across conversations. Status: open, in_progress, blocked, done."""
+    __tablename__ = "work_items"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    agent_id: Mapped[int | None] = mapped_column(ForeignKey("agents.id", ondelete="SET NULL"))
+    title: Mapped[str] = mapped_column(String(200))
+    details: Mapped[str] = mapped_column(Text(), default="")
+    status: Mapped[str] = mapped_column(String(16), default="open")
+    version: Mapped[int] = mapped_column(Integer(), default=1)  # An edit must name the version it started from.
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(), default=now)
+
+class WorkNote(Base):
+    """One line of an item's history. agent_name is empty when the person wrote it."""
+    __tablename__ = "work_notes"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    item_id: Mapped[int] = mapped_column(ForeignKey("work_items.id", ondelete="CASCADE"), index=True)
+    chat_id: Mapped[int | None] = mapped_column(ForeignKey("chats.id", ondelete="SET NULL"))
+    agent_name: Mapped[str] = mapped_column(String(80), default="")
+    content: Mapped[str] = mapped_column(Text())
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=now)
 
 class Trigger(Base):
     """A webhook address that starts an agent. encrypted_secret holds the address token and signing secret."""
