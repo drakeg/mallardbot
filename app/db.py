@@ -259,7 +259,7 @@ class RepoRule(Base):
     rule: Mapped[str] = mapped_column(String(10))
 
 class WorkItem(Base):
-    """A task one person's agents share across conversations. Status: open, in_progress, blocked, done."""
+    """A task one person's agents share across conversations, and with the people in WorkShare. Status: open, in_progress, blocked, done."""
     __tablename__ = "work_items"
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
@@ -278,7 +278,29 @@ class WorkNote(Base):
     item_id: Mapped[int] = mapped_column(ForeignKey("work_items.id", ondelete="CASCADE"), index=True)
     chat_id: Mapped[int | None] = mapped_column(ForeignKey("chats.id", ondelete="SET NULL"))
     agent_name: Mapped[str] = mapped_column(String(80), default="")
+    author: Mapped[str] = mapped_column(String(80), default="", server_default="")  # Username. Empty on notes from before sharing: the item's owner.
     content: Mapped[str] = mapped_column(Text())
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=now)
+
+class WorkShare(Base):
+    """Someone else who can see an item. role: view or edit. No row means no access."""
+    __tablename__ = "work_shares"
+    item_id: Mapped[int] = mapped_column(ForeignKey("work_items.id", ondelete="CASCADE"), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True, index=True)
+    role: Mapped[str] = mapped_column(String(10))
+
+class CommandRun(Base):
+    """Log of every command that was started. Kept when its conversation is deleted. Status: running, finished, timeout, stopped, failed, interrupted."""
+    __tablename__ = "command_runs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(Integer())
+    chat_id: Mapped[int | None] = mapped_column(Integer())
+    agent_name: Mapped[str] = mapped_column(String(80), default="")
+    command: Mapped[str] = mapped_column(Text())
+    path: Mapped[str] = mapped_column(String(300), default="")
+    status: Mapped[str] = mapped_column(String(16), default="running")
+    exit_code: Mapped[int | None] = mapped_column(Integer())
+    seconds: Mapped[float | None] = mapped_column(Float())
     created_at: Mapped[datetime] = mapped_column(DateTime(), default=now)
 
 class Trigger(Base):

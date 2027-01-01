@@ -92,3 +92,12 @@ Acceptance: a tool-enabled agent can actually clone a public GitHub repository a
 - [x] Backup download, checked restore over an installation in use, and restore on first run.
 - [x] Bot fixes from a review against the service documentation: rate-limit waits, no repeated parts after a failed send, emoji-safe message lengths, Telegram renumbering after a quiet week, a clear message when a webhook is set.
 - [ ] Confirm publishing with a real GitHub token, and the bots with real accounts (tested with local stand-ins).
+
+### Isolated commands, live progress and team work items increment (v0.8.0)
+- [x] Separate runner container: no network, data, keys or privileges; a new account for each command; wiped after each one.
+- [x] Off by default, administrator allowlist without a shell, approval of every command tied to the exact files and limits, repository rule to block.
+- [x] Time, memory, process, disk and output limits, and a command log.
+- [x] Live output from commands and clone progress, also after a reload; stop one command or the whole answer.
+- [x] Work items shared with chosen people to view or edit; agent changes to shared items need approval; private items stay private.
+- [x] Isolation checked against the real container in CI (`scripts/runner_check.py`).
+- [ ] Still open: publishing with a real GitHub token, and the bots with real accounts. None was connected at the time.

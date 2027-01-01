@@ -21,8 +21,8 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select, func, delete, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from .db import DATA_DIR, SessionLocal, engine, LOCK_BOOTSTRAP, exclusive, migrate, User, LoginSession, Provider, Agent, AgentMemory, Chat, Message, Setting, Audit, AgentTool, Run, ToolCall, Schedule, ScheduleJob, AgentHandoff, AgentMcpTool, Connector, McpServer, McpAccount, GitAccount, Trigger, Bot, BotLink, InboundEvent, Notification, NotifyPref, RepoRule, WorkItem, WorkNote, now
-from . import backup, bots, connectors, github, inbound, mcp, oauth, providers, rules, runner, scheduler, tools, work
+from .db import DATA_DIR, SessionLocal, engine, LOCK_BOOTSTRAP, exclusive, migrate, User, LoginSession, Provider, Agent, AgentMemory, Chat, Message, Setting, Audit, AgentTool, Run, ToolCall, Schedule, ScheduleJob, AgentHandoff, AgentMcpTool, Connector, McpServer, McpAccount, GitAccount, Trigger, Bot, BotLink, InboundEvent, Notification, NotifyPref, RepoRule, WorkItem, WorkNote, WorkShare, CommandRun, now
+from . import backup, bots, commands, connectors, github, inbound, mcp, notify, oauth, providers, rules, runner, scheduler, tools, work
 from .proxy import EdgeConfig, EdgeMiddleware
 from .security import decrypt, encrypt, hash_password, valid_password, new_session, token_hash
 
@@ -69,7 +69,7 @@ async def lifespan(_):
     await stop_background()
     await runner.shutdown()
 
-app = FastAPI(title="MallardBot", version="0.7.0", lifespan=lifespan, docs_url=None, redoc_url=None)
+app = FastAPI(title="MallardBot", version="0.8.0", lifespan=lifespan, docs_url=None, redoc_url=None)
 app.add_middleware(EdgeMiddleware, config=EDGE)
 STATIC = os.path.join(os.path.dirname(__file__), "..", "static")
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -226,6 +226,15 @@ class WorkPayload(BaseModel):
 
 class NotePayload(BaseModel):
     content: str = Field(min_length=1, max_length=4000, pattern=r"\S")
+
+class SharePayload(BaseModel):
+    user_id: int
+    role: str = Field(pattern=f"^({'|'.join(work.ROLES)})$")
+
+class CommandsPayload(BaseModel):
+    enabled: bool
+    allowed: list[str] = Field(max_length=200)
+    timeout: int = Field(ge=commands.TIMEOUTS[0], le=commands.TIMEOUTS[1])
 
 class BackupPayload(BaseModel):
     """name picks a copy saved before a restore; empty makes a new backup."""
@@ -658,6 +667,8 @@ def call_json(t, user_id, git_login="", always=()):
     if t.tool == "read_file": note = "Reads a text file from your private workspace; does not modify it."
     if t.tool == "list_files": note = "Lists files in your private workspace; does not modify them."
     if t.tool == "remember": note = "Adds this line to your private memory for this agent, which is sent to its model in future chats. You can edit or delete it under Agents, Memory."
+    if t.tool == "run_command": note = "Runs this one command in the isolated command runner: no network, no access to your other files, accounts or keys. It can still run any code those files contain. The output goes to the agent's model."
+    if t.tool == "work_update" and t.preview: note = "Changes a work item that other people can see. Your approval covers this one change."
     if t.label: note = "Runs on the external MCP server named above, which receives exactly these arguments. MallardBot cannot undo what happens there. Your approval covers this one call."
     return {"id": t.id, "label": t.label, "tool": t.tool, "arguments": arguments, "status": t.status, "result": t.result,
             "note": note, "preview": t.preview or preview, "scope_approved": t.scope_approved,
@@ -669,9 +680,10 @@ def read_chat(chat_id: int, auth=Depends(current_auth), db: Session = Depends(db
     messages = db.scalars(select(Message).where(Message.chat_id == c.id).order_by(Message.id)).all()
     calls, git = defaultdict(list), db.get(GitAccount, auth[0].id)
     always = set(db.scalars(select(RepoRule.repo).where(RepoRule.user_id == auth[0].id, RepoRule.action == "write", RepoRule.rule.in_(("always", "block")))))
-    for t in db.scalars(select(ToolCall).where(ToolCall.chat_id == c.id).order_by(ToolCall.id)):
-        calls[t.message_id].append(call_json(t, auth[0].id, git.login if git else "", always))
     run = last_run(db, c.id)
+    progress = dict(runner.progress(run.id)) if run else {}
+    for t in db.scalars(select(ToolCall).where(ToolCall.chat_id == c.id).order_by(ToolCall.id)):
+        calls[t.message_id].append({**call_json(t, auth[0].id, git.login if git else "", always), "progress": progress.get(t.id, "") if t.status == "executing" else ""})
     return {"id": c.id, "title": c.title, "agent_id": c.agent_id,
             "workspace_auto_tools": sorted(runner.scoped_tools(c)),
             "run": {"status": run.status, "error": run.error} if run else None,
@@ -729,6 +741,16 @@ async def cancel_run(chat_id: int, auth=Depends(current_auth), db: Session = Dep
     await runner.cancel(run.id)
     audit(db, auth[0].id, "run.cancelled", f"run={run.id} chat={chat_id}")
     db.commit()
+    return {"ok": True}
+
+@app.post("/api/tool-calls/{call_id}/stop")
+async def stop_tool_call(call_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    """Stop one command. The agent is told, and carries on."""
+    call = db.get(ToolCall, call_id)
+    if not call: fail(404, "Tool request not found")
+    own_chat(db, call.chat_id, auth[0].id)
+    if call.tool != "run_command" or not runner.stop_call(call.run_id, call_id): fail(409, "This command is not running")
+    audit(db, auth[0].id, "command.stopped", f"call={call_id} chat={call.chat_id}"); db.commit()
     return {"ok": True}
 
 @app.post("/api/tool-calls/{call_id}/decision")
@@ -839,24 +861,35 @@ def set_repository_rules(owner: str, name: str, payload: RulesPayload, auth=Depe
     audit(db, user_id, "repository.rules", f"repo={repo} " + " ".join(f"{a}={r}" for a, r in sorted(payload.rules.items()))); db.commit()
     return {"repo": repo, "cloned": repo in cloned(user_id), "rules": rules.rules(db, user_id, repo)}
 
-# --- Shared work items ------------------------------------------------------
+# --- Work items ---------------------------------------------------------------
 
-def work_json(item): return {"id": item.id, "title": item.title, "details": item.details, "status": item.status, "agent_id": item.agent_id, "version": item.version, "updated_at": utc(item.updated_at)}
+def work_json(db, item, user_id):
+    owner = item.user_id == user_id
+    return {"id": item.id, "title": item.title, "details": item.details, "status": item.status, "agent_id": item.agent_id, "version": item.version, "updated_at": utc(item.updated_at),
+        "role": work.access(db, user_id, item.id)[1], "owner": work.username(db, item.user_id), "shared": bool(not owner or work.shares(db, item))}
 
-def work_detail(db, item):
-    return {**work_json(item), "notes": [{"id": n.id, "content": n.content, "agent_name": n.agent_name, "chat_id": n.chat_id, "created_at": utc(n.created_at)} for n in work.notes(db, item, work.MAX_NOTES)]}
+def work_detail(db, item, user):
+    """Conversation links are for the person whose conversation it is; notes show everyone who wrote them."""
+    found, owner = work.notes(db, item, work.MAX_NOTES), work.username(db, item.user_id)
+    mine = set(db.scalars(select(Chat.id).where(Chat.user_id == user.id, Chat.id.in_([n.chat_id for n in found if n.chat_id]))))
+    return {**work_json(db, item, user.id), "shares": [{"user_id": i, "username": n, "role": r} for i, n, r in work.shares(db, item)],
+        "notes": [{"id": n.id, "content": n.content, "agent_name": n.agent_name, "author": n.author or owner, "chat_id": n.chat_id if n.chat_id in mine else None, "created_at": utc(n.created_at)} for n in found]}
 
-def own_work(db, item_id, user_id):
-    try: return work.own(db, user_id, item_id)
+def find_work(db, item_id, user_id, need="view"):
+    """need: view, edit or owner."""
+    try: item, role = work.access(db, user_id, item_id)
     except tools.ToolError: fail(404, "Work item not found")
+    if need == "edit" and role == "view": fail(403, "This item was shared with you for viewing only")
+    if need == "owner" and role != "owner": fail(403, "Only the person who owns this item can do that")
+    return item
 
 @app.get("/api/work")
 def get_work(auth=Depends(current_auth), db: Session = Depends(db_session)):
-    return [work_json(i) for i in work.ordered(db, auth[0].id)]
+    return [work_json(db, i, auth[0].id) for i in work.ordered(db, auth[0].id)]
 
 @app.get("/api/work/{item_id}")
 def read_work(item_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
-    return work_detail(db, own_work(db, item_id, auth[0].id))
+    return work_detail(db, find_work(db, item_id, auth[0].id), auth[0])
 
 @app.post("/api/work", status_code=201)
 def create_work(payload: WorkPayload, auth=Depends(current_auth), db: Session = Depends(db_session)):
@@ -866,32 +899,80 @@ def create_work(payload: WorkPayload, auth=Depends(current_auth), db: Session = 
     except tools.ToolError as exc: fail(409, str(exc))
     item.status = payload.status
     audit(db, auth[0].id, "work.added", f"item={item.id}"); db.commit()
-    return work_detail(db, item)
+    return work_detail(db, item, auth[0])
 
 @app.put("/api/work/{item_id}")
 def update_work(item_id: int, payload: WorkPayload, auth=Depends(current_auth), db: Session = Depends(db_session)):
     exclusive(db, LOCK_BOOTSTRAP)
-    item = own_work(db, item_id, auth[0].id)
+    item = find_work(db, item_id, auth[0].id, "edit")
     if payload.version != item.version: fail(409, "This item changed while you were editing. Copy your text, reopen it and try again.")
     if payload.agent_id and not db.get(Agent, payload.agent_id): fail(422, "Unknown agent")
     work.change(item, title=payload.title.strip(), details=payload.details.strip(), status=payload.status, agent_id=payload.agent_id)
     audit(db, auth[0].id, "work.updated", f"item={item.id} status={item.status}"); db.commit()
-    return work_detail(db, item)
+    return work_detail(db, item, auth[0])
 
 @app.post("/api/work/{item_id}/notes", status_code=201)
 def note_work(item_id: int, payload: NotePayload, auth=Depends(current_auth), db: Session = Depends(db_session)):
     exclusive(db, LOCK_BOOTSTRAP)
-    item = own_work(db, item_id, auth[0].id)
-    try: work.add_note(db, item, payload.content.strip())
+    item = find_work(db, item_id, auth[0].id, "edit")
+    try: work.add_note(db, item, payload.content.strip(), author=auth[0].username)
     except tools.ToolError as exc: fail(409, str(exc))
     item.updated_at = now(); db.commit()
-    return work_detail(db, item)
+    return work_detail(db, item, auth[0])
 
 @app.delete("/api/work/{item_id}")
 def delete_work(item_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
-    db.delete(own_work(db, item_id, auth[0].id))
+    db.delete(find_work(db, item_id, auth[0].id, "owner"))
     audit(db, auth[0].id, "work.deleted", f"item={item_id}"); db.commit()
     return {"ok": True}
+
+@app.get("/api/people")
+def get_people(auth=Depends(current_auth), db: Session = Depends(db_session)):
+    """Names to share with. Any member can see who else has an active account, and nothing more."""
+    return [{"id": i, "username": n} for i, n in db.execute(select(User.id, User.username).where(User.enabled == True, User.id != auth[0].id).order_by(User.username))]
+
+@app.put("/api/work/{item_id}/shares")
+def share_work(item_id: int, payload: SharePayload, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    exclusive(db, LOCK_BOOTSTRAP)
+    item, person = find_work(db, item_id, auth[0].id, "owner"), db.get(User, payload.user_id)
+    if not person or not person.enabled or person.id == auth[0].id: fail(422, "Choose someone with an active account")
+    share = db.get(WorkShare, (item.id, person.id))
+    if share: share.role = payload.role
+    else:
+        db.add(WorkShare(item_id=item.id, user_id=person.id, role=payload.role))
+        notify.add(db, person.id, "work", f"{auth[0].username} shared work item #{item.id} with you")
+    work.change(item)  # A pending agent change was approved for a different audience.
+    audit(db, auth[0].id, "work.shared", f"item={item.id} user={person.id} role={payload.role}"); db.commit()
+    return work_detail(db, item, auth[0])
+
+@app.delete("/api/work/{item_id}/shares/{user_id}")
+def unshare_work(item_id: int, user_id: int, auth=Depends(current_auth), db: Session = Depends(db_session)):
+    """The owner can remove anyone. Others can remove themselves."""
+    exclusive(db, LOCK_BOOTSTRAP)
+    item = find_work(db, item_id, auth[0].id, "view" if user_id == auth[0].id else "owner")
+    if not db.execute(delete(WorkShare).where(WorkShare.item_id == item.id, WorkShare.user_id == user_id)).rowcount: fail(404, "This item is not shared with that person")
+    work.change(item)
+    audit(db, auth[0].id, "work.unshared", f"item={item.id} user={user_id}"); db.commit()
+    return {"ok": True}
+
+# --- Commands -----------------------------------------------------------------
+
+@app.get("/api/commands")
+async def get_commands(auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    cfg = commands.config(db)
+    names = dict(db.execute(select(User.id, User.username)).all())
+    runs = db.scalars(select(CommandRun).order_by(CommandRun.id.desc()).limit(50)).all()
+    return {"enabled": cfg.enabled, "allowed": cfg.allowed, "timeout": cfg.timeout, "available": await commands.available(),
+        "runs": [{"id": r.id, "username": names.get(r.user_id, ""), "agent_name": r.agent_name, "command": r.command, "path": r.path, "status": r.status, "exit_code": r.exit_code, "seconds": r.seconds, "created_at": utc(r.created_at)} for r in runs]}
+
+@app.put("/api/commands")
+def set_commands(payload: CommandsPayload, auth=Depends(auth_admin), db: Session = Depends(db_session)):
+    try: allowed = commands.clean_allowed(payload.allowed)
+    except tools.ToolError as exc: fail(422, str(exc))
+    if payload.enabled and not allowed: fail(422, "List at least one command before turning this on")
+    commands.save(db, payload.enabled, allowed, payload.timeout)
+    audit(db, auth[0].id, "commands.settings", f"enabled={payload.enabled} timeout={payload.timeout} allowed={'; '.join(allowed)}"); db.commit()
+    return {"enabled": payload.enabled, "allowed": allowed, "timeout": payload.timeout}
 
 # --- Backup and restore ------------------------------------------------------
 

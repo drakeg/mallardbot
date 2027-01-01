@@ -8,6 +8,7 @@ Versioning follows Semantic Versioning. MVP target is **0.1.0** after browser wo
 - v0.5.0 candidate: MCP tool connections with admin grants and per-call approval, provider readiness tests with clearer failure and retry messages, agent-proposed memory with delete, and migration 0008. Includes everything listed as unreleased below.
 - v0.6.0 candidate: personal OAuth sign-in to MCP servers, webhook triggers, Telegram and Discord bots, private GitHub repositories with status, diff and branch tools, password recovery from the server, and migration 0009.
 - v0.7.0 candidate: commit, push and pull request tools with approval of the exact change, rules for each repository, shared work items, backup and restore from the browser, sturdier Telegram and Discord delivery, and migration 0010.
+- v0.8.0 candidate: allowlisted commands in an isolated runner container (off by default), live output with stop, work items shared with chosen people, and migration 0011. **Changed:** Docker Compose starts a second container, `runner`, which stays idle until commands are turned on. Update with `docker compose up -d --build`.
 - v1.0.0 planned: validated production deployment, backups, compatibility and security.
 
 - Unreleased: actionable model discovery errors, deduplicated model IDs and provider-specific discovery results.

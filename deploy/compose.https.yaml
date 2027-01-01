@@ -4,7 +4,7 @@ services:
     ports: !reset []  # Only Caddy is published.
     environment:
       MALLARDBOT_PUBLIC_URL: "https://${MALLARDBOT_DOMAIN:?Set MALLARDBOT_DOMAIN}"
-      MALLARDBOT_TRUSTED_PROXIES: 172.30.98.2
+      MALLARDBOT_TRUSTED_PROXIES: "${MALLARDBOT_EDGE_NET:-172.30.98}.2"
     networks:
       default: {}
       edge: {}
@@ -19,11 +19,11 @@ services:
       - caddy-data:/data
     networks:
       edge:
-        ipv4_address: 172.30.98.2
+        ipv4_address: "${MALLARDBOT_EDGE_NET:-172.30.98}.2"
 networks:
   edge:
     ipam:
       config:
-        - subnet: 172.30.98.0/24
+        - subnet: "${MALLARDBOT_EDGE_NET:-172.30.98}.0/24"
 volumes:
   caddy-data:

@@ -7,6 +7,7 @@ services:
       - "${MALLARDBOT_BIND:-0.0.0.0}:${MALLARDBOT_PORT:-8098}:8080"
     volumes:
       - mallardbot-data:/data
+      - runner-socket:/run/runner
     environment:
       MALLARDBOT_DATA_DIR: /data
       MALLARDBOT_SECURE_COOKIE: "${MALLARDBOT_SECURE_COOKIE:-0}"
@@ -14,6 +15,7 @@ services:
       MALLARDBOT_TRUSTED_PROXIES: "${MALLARDBOT_TRUSTED_PROXIES:-}"
       MALLARDBOT_MODEL_TIMEOUT: "${MALLARDBOT_MODEL_TIMEOUT:-}"
       DATABASE_URL: "${DATABASE_URL:-}"
+      MALLARDBOT_RUNNER_SOCKET: /run/runner/commands.sock
     extra_hosts:
       - "host.docker.internal:host-gateway"
     security_opt:
@@ -23,5 +25,29 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+  # Runs approved commands, and does nothing until an administrator turns them on under Settings.
+  # It has no network, no MallardBot data, and only its own temporary files to write to.
+  runner:
+    build:
+      context: .
+      target: runner
+    restart: unless-stopped
+    init: true
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETGID, SETUID]  # To give each command its own account, and to clean up after it.
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: "${MALLARDBOT_RUNNER_MEMORY:-1g}"
+    memswap_limit: "${MALLARDBOT_RUNNER_MEMORY:-1g}"
+    cpus: "${MALLARDBOT_RUNNER_CPUS:-1}"
+    pids_limit: 256
+    tmpfs:
+      - /work:exec,nosuid,nodev,size=500m,mode=755
+      - /tmp:nosuid,nodev,size=100m,mode=1777
+    volumes:
+      - runner-socket:/run/runner
 volumes:
+  runner-socket:
   mallardbot-data:
