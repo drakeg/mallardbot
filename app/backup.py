@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import os
+import secrets
 import re
 import shutil
 import sys
@@ -127,6 +128,8 @@ def create(out):
         add(tar, MANIFEST, io.BytesIO(manifest), len(manifest))
     return json.loads(manifest)
 
+MIN_FREE = 200_000_000  # Stop unpacking before the disk is full, which would also stop the running app.
+
 def unpack(source, staging):
     """Extract only expected names into staging and check every hash. Nothing else is touched."""
     seen = {}
@@ -140,6 +143,7 @@ def unpack(source, staging):
                 digest = hashlib.sha256()
                 with open(target, "xb") as f, tar.extractfile(member) as data:
                     while chunk := data.read(1 << 20):
+                        if shutil.disk_usage(staging).free < MIN_FREE: raise BackupError("There is not enough free disk space on the server to unpack this backup.")
                         digest.update(chunk); f.write(chunk)
                 target.chmod(0o600)
                 seen[member.name] = digest.hexdigest()
@@ -182,19 +186,20 @@ def insert_rows(conn, staging):
             if "id" in table.columns:
                 conn.execute(text(f"SELECT setval(pg_get_serial_sequence('{table.name}', 'id'), GREATEST((SELECT MAX(id) FROM {table.name}), 1), (SELECT COUNT(*) > 0 FROM {table.name}))"))
 
-def restore(source):
+def restore(source, replace=False):
+    """Load a backup. replace overwrites an installation in use; the caller stops all work and saves a copy first."""
     staging = Path(tempfile.mkdtemp(prefix=".restore-", dir=DATA_DIR))
-    placed = []
+    placed, aside = [], []
     try:
         manifest = unpack(source, staging)
-        if KEY_PATH.exists() or (WORKSPACES.exists() and any(WORKSPACES.iterdir())):
+        if not replace and (KEY_PATH.exists() or (WORKSPACES.exists() and any(WORKSPACES.iterdir()))):
             raise BackupError(f"{DATA_DIR} already holds an encryption key or workspaces. Restore into an empty data directory.")
         with maintenance_engine().begin() as conn:
             if not IS_SQLITE:
                 exclusive(conn, LOCK_MIGRATE); exclusive(conn, LOCK_BOOTSTRAP)
             check_adoptable(conn)
             existing = reflect(conn)
-            if "users" in existing.tables and conn.scalar(select(func.count()).select_from(existing.tables["users"])):
+            if not replace and "users" in existing.tables and conn.scalar(select(func.count()).select_from(existing.tables["users"])):
                 raise BackupError("The target database already has accounts. Restore into an empty database.")
             # Rebuild an unclaimed schema at the backup's own revision, load it, then upgrade.
             existing.drop_all(conn)
@@ -202,7 +207,12 @@ def restore(source):
             upgrade(conn, manifest["revision"])
             insert_rows(conn, staging)
             upgrade(conn)
-            if WORKSPACES.exists(): WORKSPACES.rmdir()
+            if replace:
+                for path in (KEY_PATH, WORKSPACES):
+                    if path.exists():
+                        old = DATA_DIR / f".replaced-{secrets.token_hex(6)}"
+                        os.rename(path, old); aside.append((old, path))
+            elif WORKSPACES.exists(): WORKSPACES.rmdir()
             for name in (KEY, "workspaces"):
                 if (staging / name).exists():
                     os.rename(staging / name, DATA_DIR / name)
@@ -210,10 +220,49 @@ def restore(source):
     except BaseException:
         for path in placed:
             shutil.rmtree(path) if path.is_dir() else path.unlink()
+        for old, path in aside: os.rename(old, path)
         raise
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+    for old, _ in aside: shutil.rmtree(old, ignore_errors=True) if old.is_dir() else old.unlink(missing_ok=True)
     return manifest
+
+# --- From the browser ------------------------------------------------------
+
+SAVED = DATA_DIR / "backups"  # Made before a restore replaces everything.
+KEEP_SAVED = 3
+SAVED_NAME = re.compile(r"before-restore-[0-9]{8}-[0-9]{6}-[0-9]{6}\.tar\.gz")
+
+def stamp():
+    return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+
+def create_file(path):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as out: return create(out)
+    except BaseException:
+        os.unlink(path)
+        raise
+
+def saved_copies():
+    return sorted((p for p in SAVED.iterdir() if SAVED_NAME.fullmatch(p.name) and p.is_file()), reverse=True) if SAVED.is_dir() else []
+
+def save_copy():
+    SAVED.mkdir(mode=0o700, exist_ok=True)
+    path = SAVED / f"before-restore-{stamp()}-{datetime.now(timezone.utc):%f}.tar.gz"
+    create_file(path)
+    for old in saved_copies()[KEEP_SAVED:]: old.unlink(missing_ok=True)
+    return path.name
+
+def check_file(path):
+    with tempfile.TemporaryDirectory(prefix=".restore-", dir=DATA_DIR) as staging, open(path, "rb") as source:
+        return unpack(source, Path(staging))
+
+def clean_up():
+    """Remove what an interrupted download, upload or restore left behind. Run before the app starts work."""
+    for path in DATA_DIR.iterdir():
+        if path.name.startswith((".backup-", ".upload-", ".restore-")):
+            shutil.rmtree(path, ignore_errors=True) if path.is_dir() else path.unlink(missing_ok=True)
 
 def summary(manifest):
     files = sum(name.startswith("workspaces/") for name in manifest["files"])
@@ -229,12 +278,7 @@ def main(argv=None):
             if args.file == "-":
                 manifest = create(sys.stdout.buffer)
             else:
-                fd = os.open(args.file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                try:
-                    with os.fdopen(fd, "wb") as out: manifest = create(out)
-                except BaseException:
-                    os.unlink(args.file)
-                    raise
+                manifest = create_file(args.file)
             say(f"Backed up {summary(manifest)}. This file contains the encryption key: store it as a secret.")
         else:
             with (sys.stdin.buffer if args.file == "-" else open(args.file, "rb")) as source:

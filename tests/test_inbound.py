@@ -155,3 +155,34 @@ def test_long_answers_are_split():
     text = "word " * 2000; parts = list(bots.pieces(text, 1900))
     assert all(len(p) <= 1900 for p in parts) and " ".join(p.strip() for p in parts).split() == text.split()
     assert list(bots.pieces("x" * 4001, 1900)) == ["x" * 1900, "x" * 1900, "x" * 201] and list(bots.pieces("", 10)) == []
+
+def test_length_is_counted_as_the_services_count_it():
+    parts = list(bots.pieces("🦆" * 5000, 4000)); assert "".join(parts) == "🦆" * 5000 and max(map(bots.size, parts)) <= 4000
+    assert list(bots.pieces("ab 🦆 cd", 5)) == ["ab", "🦆", "cd"] or max(map(bots.size, bots.pieces("ab 🦆 cd", 5))) <= 5
+
+def test_rate_limits_are_honoured_and_delivered_parts_are_not_repeated(monkeypatch):
+    import asyncio, httpx
+    answers, sent = [200, 429], []
+    def handler(request):
+        status = answers.pop(0) if answers else 200
+        if status == 200: sent.append(json.loads(request.content)["text"]); return httpx.Response(200, json={"ok": True, "result": {}})
+        return httpx.Response(429, json={"ok": False, "parameters": {"retry_after": 77}})
+    monkeypatch.setattr(bots, "web", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    with pytest.raises(bots.Undelivered) as stopped: asyncio.run(bots.send("telegram", "1:x", "5", "a" * 4000 + "b" * 4000 + "c"))
+    assert stopped.value.wait == 77 and sent == ["a" * 4000]
+    asyncio.run(bots.send("telegram", "1:x", "5", stopped.value.rest)); assert "".join(sent).replace("\n", "") == "a" * 4000 + "b" * 4000 + "c"
+    assert bots.asked_wait(httpx.Response(429), {"retry_after": .3}) == 1 and bots.asked_wait(httpx.Response(429), {}) == 5
+
+def test_a_webhook_conflict_is_explained(monkeypatch):
+    import asyncio, httpx
+    from app.tools import ToolError
+    async def ask(text):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(409, json={"ok": False, "description": text}))) as c: await bots.telegram_call(c, "1:x", "getUpdates")
+    with pytest.raises(ToolError, match="web address"): asyncio.run(ask("Conflict: can't use getUpdates method while webhook is active"))
+    with pytest.raises(ToolError, match="Another program"): asyncio.run(ask("Conflict: terminated by other getUpdates request"))
+
+def test_telegram_numbering_may_restart(env):
+    b = linked(env, "telegram", TELEGRAM_TOKEN, 91)
+    time.sleep(1.5)  # Long enough for an empty answer, which confirms everything older.
+    env.chat.telegram("After a quiet week", 91, update=3); said(env, "91", "Confirmed local model response")
+    env.owner.call("DELETE", f"/api/bots/{b['id']}")

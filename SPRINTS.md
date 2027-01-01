@@ -36,7 +36,7 @@ Acceptance: time-triggered actions are persisted, can be disabled and resume cor
 ## Sprint 3 — Commercial pilot
 Acceptance: SMB can install, create users, connect private models, and complete a representative workflow without developer help.
 - [ ] Multi-tenancy decision and enterprise SSO feasibility
-- [ ] Backup/restore from the browser (command line done, portable between SQLite and PostgreSQL)
+- [x] Backup/restore from the browser and the command line, portable between SQLite and PostgreSQL
 - [ ] Customer interview, priced pilot, onboarding and support workflow
 - [ ] Observability, threat model, accessibility and releases
 
@@ -60,7 +60,8 @@ Acceptance: a tool-enabled agent can actually clone a public GitHub repository a
 - [x] Workspace quotas, staged checkout, URL allowlist, approval and isolation tests.
 - [x] Preserve repository metadata in backups.
 - [x] Private repository authentication with a personal token; branch, status and diff tools.
-- [ ] Commits and pull requests with approval; isolated command execution.
+- [x] Commits, pushes and pull requests with approval.
+- [ ] Isolated command execution.
 
 ### Conversation approvals and action transparency
 - [x] Allow once or grant workspace clone/write actions for the current chat; revoke and audit.
@@ -83,3 +84,11 @@ Acceptance: a tool-enabled agent can actually clone a public GitHub repository a
 - [x] Account linking by one-time code; approvals stay in the browser.
 - [x] `python -m app.recover` and a hint on the sign-in page.
 - [ ] Try the bots with real Telegram and Discord accounts, and sign-in with a hosted MCP server.
+
+### Git publishing, repository rules, work items and browser backup increment (v0.7.0)
+- [x] Commit, push and pull request tools; approval tied to the exact tree, commits or branches.
+- [x] Rules per person and repository, enforced when requested and again before running.
+- [x] Work items shared between one person's conversations and agents, with history.
+- [x] Backup download, checked restore over an installation in use, and restore on first run.
+- [x] Bot fixes from a review against the service documentation: rate-limit waits, no repeated parts after a failed send, emoji-safe message lengths, Telegram renumbering after a quiet week, a clear message when a webhook is set.
+- [ ] Confirm publishing with a real GitHub token, and the bots with real accounts (tested with local stand-ins).

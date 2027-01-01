@@ -3,6 +3,7 @@ const $ = (sel, root=document) => root.querySelector(sel);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
 let state = {claimed:true, user:null, agents:[], chats:[], branding:{site_name:"MallardBot",accent_color:"#5bd5bd"}};
 let mcpServers=[], editingMcp=null, health=null, modelNote="", memoryEdit=null, tools=[], files=[], live=new Map(), pollTimer;
+let repos=[], workItems=[], workOpen=null, workEdit=false, restoreCheck=null, savedBackups=[];
 let accounts={mcp:[],github:null,bots:[]}, bots=[], editingBot=null, triggers=[], editingTrigger=null, linkCode=null;
 let providers=[], users=[], audits=[], screen="home", chatId=null, chatData=null, editId=null, editingProvider=null, schedules=[], connectors=[], editingConnector=null, inbox={unread:0,items:[]}, inboxTimer, editingSchedule=null, scheduleTimer, discovered=[], discoveredProvider=null, toastTimer;
 const admin = () => state.user && ["owner","admin"].includes(state.user.role);
@@ -37,7 +38,7 @@ function render() {
   document.title=state.branding.site_name+" — Your AI workspace";
   if(!state.user){$("#root").innerHTML=authScreen();return;}
   $("#root").innerHTML='<div class="app"><aside class="rail">'+sidebar()+'</aside><div class="main">'+topbar()+
-    (screen==="chat"?chatScreen():screen==="agents"?agentsScreen():screen==="models"?modelsScreen():screen==="files"?filesScreen():screen==="schedules"?schedulesScreen():screen==="notifications"?inboxScreen():screen==="users"?usersScreen():screen==="settings"?settingsScreen():homeScreen())+
+    (screen==="chat"?chatScreen():screen==="agents"?agentsScreen():screen==="models"?modelsScreen():screen==="work"?workScreen():screen==="files"?filesScreen():screen==="schedules"?schedulesScreen():screen==="notifications"?inboxScreen():screen==="users"?usersScreen():screen==="settings"?settingsScreen():homeScreen())+
     '<footer>Independent AI infrastructure · <a href="https://github.com/drakeg/mallardbot" target="_blank" rel="noopener">Open-source MIT</a> · Developed by Mad Mallard Solutions</footer></div></div>';
   if(screen==="chat") {const thread=$(".chat-thread"); if(thread)thread.scrollTop=thread.scrollHeight;}
 }
@@ -49,11 +50,70 @@ function authScreen() {
     '<form id="auth-form"><div class="field"><label for="username">Username</label><input id="username" name="username" autocomplete="username" required minlength="3" maxlength="80"></div>'+
     '<div class="field"><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="'+(setup?"new-password":"current-password")+'" required minlength="12"></div>'+
     '<button class="button primary" type="submit">'+(setup?"Create owner account":"Sign in")+'</button></form>'+
+    (setup?'<details class="hint" '+(restoreCheck?"open":"")+'><summary>Moving from another MallardBot? Restore a backup</summary>'+restoreForm()+'</details>':"")+
     '<p class="hint">'+(setup?"For security, claim this installation on a trusted local or private network.":"Your AI providers run under your own accounts or on your own hardware.")+'</p>'+(setup?"":'<details class="hint"><summary>Forgot your password?</summary><p>Whoever runs this server can set a new one. In the MallardBot folder on the server:</p><pre>docker compose exec mallardbot python -m app.recover</pre><p>That resets the owner. Add a username to reset someone else.</p></details>')+'</div>'+
     '<p class="auth-caption">Your AI. Your models. Your flock.</p></div></div>';
 }
+function restoreForm(){
+ const r=restoreCheck, used=!!state.user;
+ if(!r)return '<p>'+(used?"Everything here is replaced by the backup. A copy of the present state is saved on the server first.":"Accounts, agents, conversations and files come back as they were. You then sign in with your old password.")+'</p><label class="button small" for="restore-file">Choose backup file</label><input id="restore-file" type="file" accept=".gz,.tgz,application/gzip" class="visually-hidden">';
+ if(r.busy)return '<p role="status">'+esc(r.busy)+'</p>';
+ return '<form id="restore-form" class="link-code"><p><strong>'+esc(r.file)+'</strong> is complete. Made '+esc(when(r.created_at))+' with '+r.accounts+' account(s), '+r.conversations+' conversation(s) and '+r.files+' file(s).</p>'+
+ '<p class="hint">Its schedules and chat bots start right away. If the original is still running, stop it first.</p>'+
+ (used?'<div class="field"><label for="restore-password">Your password</label><input id="restore-password" name="password" type="password" autocomplete="current-password" required></div>':"")+
+ '<div class="actions"><button class="button '+(used?"danger":"primary")+'" type="submit">'+(used?"Replace everything and restore":"Restore this backup")+'</button>'+button("Cancel","cancel-restore","small",'type="button"')+'</div></form>';
+}
+function backupPanel(){
+ return '<div class="panel section" id="backup"><h3>Backup and restore</h3><p class="hint">One file with every account, conversation, setting and workspace file. It also holds the encryption key and saved tokens, so anyone who has it can read everything. Store it like a password.</p>'+
+ '<form id="backup-form"><div class="field"><label for="backup-password">Your password</label><div class="inline"><input id="backup-password" name="password" type="password" autocomplete="current-password" required><button class="button primary" type="submit">Download backup</button></div></div>'+
+ (savedBackups.length?'<div class="field"><label for="backup-name">Which one</label><select id="backup-name" name="name"><option value="">New backup of the present state</option>'+savedBackups.map(b=>'<option value="'+esc(b.name)+'">'+esc(b.name)+' ('+(b.size/1e6).toFixed(1)+' MB)</option>').join("")+'</select><p class="hint">The server keeps the last three states from before a restore.</p></div>':"")+'</form>'+
+ '<details class="section" '+(restoreCheck?"open":"")+'><summary>Restore a backup</summary>'+restoreForm()+'</details></div>';
+}
+async function checkRestore(file){
+ restoreCheck={busy:"Uploading and checking "+file.name+"…"};render();
+ try{
+  const r=await fetch("/api/restore/check",{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/gzip",...(state.csrf?{"x-csrf-token":state.csrf}:{})},body:file});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok)throw Error(typeof d.detail==="string"?d.detail:"The file could not be checked ("+r.status+")");
+  restoreCheck={...d,file:file.name};
+ }catch(e){restoreCheck=null;throw e;}finally{render();}
+}
+const WORK={open:"Open",in_progress:"In progress",blocked:"Blocked",done:"Done"};
+async function loadWork(){workItems=await api("/api/work");if(screen==="work"&&!workOpen)render();}
+function workScreen(){
+ if(workEdit)return workEditor();
+ if(workOpen)return workView();
+ return '<main class="content"><div class="space"><div><p class="eyebrow">Shared work</p><h1>One list for the whole flock.</h1><p class="lede">Work items carry over between your conversations and agents. Agents with the work item tools can read, add and update them. Only you can see yours.</p></div>'+button("＋ New item","create-work","primary")+'</div>'+
+ (workItems.length?Object.entries(WORK).map(([s,label])=>{const items=workItems.filter(i=>i.status===s);return items.length?'<section class="section" data-work="'+s+'"><h2>'+label+' <span class="pill">'+items.length+'</span></h2><div class="panel">'+items.map(i=>'<div class="listrow"><div><strong>#'+i.id+' '+esc(i.title)+'</strong><p>'+esc(agentName(i.agent_id)?agentName(i.agent_id)+" · ":"")+'Changed '+esc(when(i.updated_at))+'</p></div><div class="actions">'+button("Open","open-work","small",'data-id="'+i.id+'"')+'</div></div>').join("")+'</div></section>':"";}).join(""):
+ '<div class="empty"><div class="big">☑</div><h2>Nothing on the list</h2><p class="lede">Add a task here, or ask an agent to add one.</p></div>')+'</main>';
+}
+const agentName = id => state.agents.find(a=>a.id===id)?.name||"";
+function workView(){
+ const i=workOpen;
+ return '<main class="content form-width"><div class="space"><div><p class="eyebrow">Work item #'+i.id+'</p><h1>'+esc(i.title)+'</h1><p><span class="pill">'+WORK[i.status]+'</span>'+(agentName(i.agent_id)?' For '+esc(agentName(i.agent_id)):"")+'</p></div>'+button("Back","close-work","small")+'</div>'+
+ (i.details?'<div class="panel work-text">'+esc(i.details)+'</div>':"")+
+ '<div class="panel section"><div class="inline"><label for="work-agent" class="visually-hidden">Agent</label><select id="work-agent">'+state.agents.filter(a=>a.enabled).map(a=>'<option value="'+a.id+'" '+(a.id===i.agent_id?"selected":"")+'>'+esc(a.name)+'</option>').join("")+'</select>'+button("Work on this","start-work","primary",state.agents.some(a=>a.enabled)?"":"disabled")+button("Edit","edit-work")+'</div><p class="hint">Opens a new conversation with the item filled in. You can change it before sending.</p></div>'+
+ '<div class="panel section"><h3>History</h3>'+(i.notes.length?i.notes.map(n=>'<div class="listrow"><div><strong>'+esc(n.agent_name||"You")+'</strong><p class="work-text">'+esc(n.content)+'</p><p>'+esc(when(n.created_at))+'</p></div>'+(n.chat_id?button("Conversation","open-chat","small",'data-id="'+n.chat_id+'"'):"")+'</div>').join(""):'<p class="hint">No notes yet.</p>')+
+ '<form id="note-form"><div class="field"><label for="work-note">Add a note</label><textarea id="work-note" name="content" required maxlength="4000" rows="3"></textarea></div><button class="button" type="submit">Add note</button></form></div></main>';
+}
+function workEditor(){
+ const i=workOpen||{title:"",details:"",status:"open"};
+ return '<main class="content form-width"><div class="space"><h1>'+(i.id?"Edit work item":"New work item")+'</h1>'+button("Cancel","cancel-work","small")+'</div><form id="work-form" class="panel">'+
+ '<div class="field"><label for="w-title">Title</label><input id="w-title" name="title" required maxlength="200" value="'+esc(i.title)+'"></div>'+
+ '<div class="field"><label for="w-details">Details</label><textarea id="w-details" name="details" maxlength="8000" rows="8">'+esc(i.details)+'</textarea></div>'+
+ '<div class="field"><label for="w-status">Status</label><select id="w-status" name="status">'+Object.entries(WORK).map(([k,l])=>'<option value="'+k+'" '+(k===i.status?"selected":"")+'>'+l+'</option>').join("")+'</select></div>'+
+ '<div class="field"><label for="w-agent">For agent</label><select id="w-agent" name="agent_id"><option value="">Any</option>'+state.agents.map(a=>'<option value="'+a.id+'" '+(a.id===i.agent_id?"selected":"")+'>'+esc(a.name)+'</option>').join("")+'</select></div>'+
+ '<div class="actions"><button class="button primary" type="submit">Save</button>'+(i.id?button("Delete","delete-work","danger",'type="button"'):"")+'</div></form></main>';
+}
+const RULES={write:["Change files",["ask","always","allow","block"]],switch:["Switch branches",["ask","allow","block"]],commit:["Commit",["ask","block"]],push:["Push to GitHub",["ask","block"]],pull_request:["Open pull requests",["ask","block"]],remove:["Delete this clone",["ask","block"]]};
+const RULE={ask:"Ask",always:"Ask every time",allow:"Allow without asking",block:"Never"};
+function reposPanel(){
+ return repos.length?'<div class="section"><h2>Repositories</h2><p class="hint">Your rules for every agent, on top of the tools an administrator granted. “Ask” for file changes follows “Allow for this chat”; “Ask every time” does not. “Allow without asking” also covers scheduled, webhook and chat bot runs.</p>'+
+ repos.map(r=>'<details class="panel section" data-repo="'+esc(r.repo)+'"><summary><strong>'+esc(r.repo)+'</strong>'+(r.cloned?"":' <span class="pill">Not cloned</span>')+(Object.values(r.rules).some(v=>v!=="ask")?' <span class="pill ok">Custom rules</span>':"")+'</summary><div class="rule-grid">'+
+ Object.entries(RULES).map(([k,[label,choices]])=>'<div class="field"><label for="rule-'+esc(r.repo)+k+'">'+label+'</label><select id="rule-'+esc(r.repo)+k+'" data-rule="'+k+'">'+choices.map(c=>'<option value="'+c+'" '+(c===r.rules[k]?"selected":"")+'>'+RULE[c]+'</option>').join("")+'</select></div>').join("")+'</div></details>').join("")+'</div>':"";
+}
 function sidebar() {
-  const navs=[["home","⌂","Workspace"],["chat","◫","Chat"],["agents","✣","Agents"],["models","◈","Models"],["schedules","◷","Schedules"],["files","▤","Files"]];
+  const navs=[["home","⌂","Workspace"],["chat","◫","Chat"],["agents","✣","Agents"],["models","◈","Models"],["work","☑","Work"],["schedules","◷","Schedules"],["files","▤","Files"]];
   if(admin())navs.push(["users","♧","Team"]);
   navs.push(["settings","⚙","Settings"]);
   return '<div class="brand"><div class="brandmark">'+duck(null)+'</div>'+brand()+'</div><nav>'+
@@ -170,26 +230,27 @@ function chatScreen(){
  '<div class="chat-helper">Your model may run locally or remotely, according to your selected provider.</div></div>';
 }
 const CALL_LABEL={pending:"Needs your approval",approved:"Approved",executing:"Working…",done:"Done",error:"Failed",denied:"Not run",cancelled:"Stopped"};
+const PUBLISH={git_commit:"What will be committed",git_push:"What will be sent",git_open_pr:"Pull request"};
 function toolCard(c){
  const label=c.label||(tools.find(t=>t.name===c.tool)||{}).label||(c.tool==="hand_off"?"Handoff":c.tool), pending=c.status==="pending"&&!busy();
- const names={url:"Source URL",path:"Workspace path",content:"Proposed file content",connector:"Destination",note:"Memory to add",subject:"Subject",message:"Message",branch:"Branch",create:"Start a new branch",against:"Compare with",file:"File"};
- const scope=c.scope_approved?' <span class="pill">Allowed for chat</span>':"";
+ const names={url:"Source URL",path:"Workspace path",content:"Proposed file content",connector:"Destination",note:"Memory to add",subject:"Subject",message:"Message",branch:"Branch",create:"Start a new branch",against:"Compare with",file:"File",files:"Only these files",title:"Title",body:"Description",base:"Merge into",draft:"Draft"};
+ const scope=c.scope_approved?' <span class="pill">Allowed without asking</span>':"";
  return '<div class="tool-card '+esc(c.status)+'"><div class="space"><strong>'+esc(label)+'</strong><span class="pill">'+esc(CALL_LABEL[c.status]||c.status)+'</span></div>'+scope+
   (c.note?'<p class="tool-purpose">'+esc(c.note)+'</p>':"")+
-  Object.entries(c.arguments).filter(([k,v])=>c.label||v!=="").map(([k,v])=>'<div class="tool-arg-label">'+esc(names[k]||k)+'</div><pre>'+esc(typeof v==="string"?v:JSON.stringify(v))+'</pre>').join("")+
-  (c.preview?'<div class="tool-arg-label">Proposed changes</div><pre class="tool-diff">'+esc(c.preview)+'</pre>':"")+
+  Object.entries(c.arguments).filter(([k,v])=>c.label||v!==""&&!(Array.isArray(v)&&!v.length)).map(([k,v])=>'<div class="tool-arg-label">'+esc(names[k]||k)+'</div><pre>'+esc(typeof v==="string"?v:JSON.stringify(v))+'</pre>').join("")+
+  (c.preview?'<div class="tool-arg-label">'+(PUBLISH[c.tool]||"Proposed changes")+'</div><pre class="tool-diff">'+esc(c.preview)+'</pre>':"")+
   (c.result?'<details'+(c.result.length<600?' open':'')+'><summary>Result</summary><pre>'+esc(c.result)+'</pre></details>':"")+
   (pending?'<div class="actions">'+button("Allow once","approve-call","primary small",'data-id="'+c.id+'"')+
     (c.can_allow_workspace?button("Allow for this chat","allow-workspace","small",'data-id="'+c.id+'"'):"")+
     button("Deny","deny-call","small",'data-id="'+c.id+'"')+'</div>'+
-    (c.can_allow_workspace?'<p class="hint">Allow for this chat covers granted repository cloning and file creation or replacement, including future turns. Switching branches, repository deletion, web requests, MCP tools, memory and sending messages still require individual approval.</p>':""):"")+'</div>';
+    (c.can_allow_workspace?'<p class="hint">Allow for this chat covers granted repository cloning and file creation or replacement, including future turns, except where your repository rules say otherwise. Switching branches, commits, pushes, pull requests, repository deletion, web requests, MCP tools, memory and sending messages still require individual approval.</p>':""):"")+'</div>';
 }
 function filesScreen(){
  return '<main class="content"><div class="space"><div><p class="eyebrow">Private workspace</p><h1>Your files.</h1><p class="lede">Files and cloned repositories that agents with file tools can use in your conversations. Other users cannot see them.</p></div>'+
  '<label class="button primary" for="file-upload">＋ Add text files</label><input id="file-upload" type="file" multiple class="visually-hidden"></div>'+
  (files.length?'<div class="panel">'+files.map(f=>'<div class="listrow"><div><strong>'+esc(f.path)+'</strong><p>'+(f.size<1024?f.size+" bytes":(f.size/1024).toFixed(1)+" KB")+'</p></div><div class="actions">'+
   '<a class="button small" download="'+esc(f.path.split("/").pop())+'" href="/api/files/content?path='+encodeURIComponent(f.path)+'">Download</a>'+button("Delete","delete-file","small danger",'data-path="'+esc(f.path)+'"')+'</div></div>').join("")+'</div>':
- '<div class="empty"><div class="big">▤</div><h2>No files yet</h2><p class="lede">Add notes, CSVs or documents saved as text, up to 1 MB each.</p></div>')+'</main>';
+ '<div class="empty"><div class="big">▤</div><h2>No files yet</h2><p class="lede">Add notes, CSVs or documents saved as text, up to 1 MB each.</p></div>')+reposPanel()+'</main>';
 }
 const waitingCount = () => schedules.filter(s=>s.jobs.some(j=>j.status==="waiting")).length+triggers.filter(t=>t.events.some(e=>e.status==="waiting")).length;
 const DAYS=["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];
@@ -316,8 +377,8 @@ function accountsPanel(){
  accounts.bots.map(b=>row(b.name,(KIND[b.kind]||b.kind)+(b.username?" · @"+b.username:"")+(b.linked?" · "+b.linked:" · Not connected"),button(b.linked?"Reconnect":"Connect","link-bot","small"+(b.linked?"":" primary"),'data-id="'+b.id+'"')+(b.linked?button("Disconnect","unlink-bot","small",'data-id="'+b.id+'"'):""))+
   (linkCode?.id===b.id?'<div class="link-code">'+(linkCode.url?'<p><a class="button primary" href="'+esc(linkCode.url)+'" target="_blank" rel="noopener">Open Telegram and press Start</a></p>':"")+copyBox((linkCode.url?"Or send":"Send")+" this to the bot as a direct message within 15 minutes",linkCode.message)+'</div>':"")).join("")+
  (accounts.github?row("GitHub","Connected as "+accounts.github.login,button("Disconnect","github-out","small")):
-  '<form id="github-form"><div class="field"><label for="g-token">GitHub token, for private repositories</label><div class="inline"><input id="g-token" name="token" type="password" required maxlength="300" autocomplete="off" placeholder="github_pat_…"><button class="button small" type="submit">Connect</button></div>'+
-  '<p class="hint"><a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Create a fine-grained token</a> for the repositories you want, with read-only Contents access. MallardBot never pushes to GitHub.</p></div></form>')+'</div>';
+  '<form id="github-form"><div class="field"><label for="g-token">GitHub token, for private repositories and pull requests</label><div class="inline"><input id="g-token" name="token" type="password" required maxlength="300" autocomplete="off" placeholder="github_pat_…"><button class="button small" type="submit">Connect</button></div>'+
+  '<p class="hint"><a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Create a fine-grained token</a> for the repositories you want, with Contents access, read-only. To let agents push and open pull requests, which you approve each time, choose read and write for Contents and Pull requests.</p></div></form>')+'</div>';
 }
 function botsPanel(){
  return '<div class="panel section"><div class="space"><h3>Chat bots</h3>'+button("＋ Add bot","create-bot","small",state.agents.length?"":"disabled")+'</div>'+
@@ -338,7 +399,7 @@ function botEditor(){
  '<label class="checklabel"><input type="checkbox" name="enabled" '+(b.enabled?"checked":"")+'> Active</label>'+
  '<div class="actions"><button class="button primary" type="submit">Save bot</button>'+(b.id?button("Delete","delete-bot","danger",'type="button" data-id="'+b.id+'"'):"")+'</div></form></main>';
 }
-async function loadBots(){[accounts,bots]=await Promise.all([api("/api/accounts"),admin()?api("/api/bots"):[]]);if(screen==="settings"&&editingBot===null&&editingMcp===null&&editingConnector===null&&!$("main form :focus"))render();}
+async function loadBots(){[accounts,bots]=await Promise.all([api("/api/accounts"),admin()?api("/api/bots"):[]]);if(screen==="settings"&&editingBot===null&&editingMcp===null&&editingConnector===null&&!$("main form :focus")&&![...document.querySelectorAll("main input[type=password]")].some(x=>x.value))render();}
 async function loadMcp(id){
  try{
   const d=await api("/api/mcp-servers/"+id+"/refresh",{method:"POST"});await refresh();
@@ -375,7 +436,7 @@ function settingsScreen(){
  connectors.filter(c=>c.enabled).map(c=>'<option value="'+c.id+'" '+(c.id===state.notify_connector_id?"selected":"")+'>'+esc(c.name)+' ('+KIND[c.kind]+')</option>').join("")+'</select><p class="hint">Others who can see that destination will see the names of your schedules.</p></div></div>'+
  '<div class="panel section"><h3>Change your password</h3><form id="password-form"><div class="field"><label>Current password</label><input type="password" name="old_password" required></div>'+
  '<div class="field"><label>New password (12+ characters)</label><input type="password" name="new_password" required minlength="12"></div><button class="button" type="submit">Update password</button></form></div>'+
- (admin()?'<div class="panel section"><h3>Recent activity</h3>'+(audits.length?audits.slice(0,12).map(a=>'<div class="listrow"><div><strong>'+esc(a.action)+'</strong><p>'+esc(a.created_at)+' · '+esc(a.details)+'</p></div></div>').join(""):'<p class="hint">Open this tab to load the audit log.</p>')+'</div>':"")+'</main>';
+ (state.user.role==="owner"?backupPanel():"")+(admin()?'<div class="panel section"><h3>Recent activity</h3>'+(audits.length?audits.slice(0,12).map(a=>'<div class="listrow"><div><strong>'+esc(a.action)+'</strong><p>'+esc(a.created_at)+' · '+esc(a.details)+'</p></div></div>').join(""):'<p class="hint">Open this tab to load the audit log.</p>')+'</div>':"")+'</main>';
 }
 async function enterChat(id) {
  const data=await api("/api/chats/"+id);
@@ -424,14 +485,14 @@ function showLive(id,run){
  el.classList.toggle("muted",!run.text);el.textContent=run.text||run.notice||"Thinking…";
  if(pinned)thread.scrollTop=thread.scrollHeight;
 }
-async function loadFiles(){files=await api("/api/files");if(screen==="files")render();}
+async function loadFiles(){[files,repos]=await Promise.all([api("/api/files"),api("/api/repositories")]);if(screen==="files")render();}
 async function startAgent(id){
  const c=await api("/api/chats",{method:"POST",body:JSON.stringify({agent_id:id})});
  await refresh(); await enterChat(c.id);
 }
 document.addEventListener("click",async event=>{
  const screenEl=event.target.closest("[data-screen]");
- if(screenEl){screen=screenEl.dataset.screen;memoryEdit=null;health=null;editingMcp=null;editingBot=null;editingTrigger=null;linkCode=null;editId=null;editingProvider=null;editingSchedule=null;editingConnector=null;if(screen==="notifications"){try{inbox=await api("/api/notifications")}catch(e){toast(e.message,true)}}if(screen==="schedules"){render();loadSchedules().catch(e=>toast(e.message,true));return;}if(screen==="chat"){chatData=null;chatId=null;}if(screen==="files"){try{files=await api("/api/files")}catch(e){toast(e.message,true)}}if(screen==="settings"&&admin()){try{audits=await api("/api/audit")}catch(e){toast(e.message,true)}}render();if(screen==="settings")loadBots().catch(()=>{});return;}
+ if(screenEl){screen=screenEl.dataset.screen;memoryEdit=null;health=null;editingMcp=null;editingBot=null;editingTrigger=null;linkCode=null;editId=null;editingProvider=null;editingSchedule=null;editingConnector=null;if(screen==="notifications"){try{inbox=await api("/api/notifications")}catch(e){toast(e.message,true)}}if(screen==="schedules"){render();loadSchedules().catch(e=>toast(e.message,true));return;}if(screen==="chat"){chatData=null;chatId=null;}workOpen=null;workEdit=false;restoreCheck=null;if(screen==="work"){render();loadWork().catch(e=>toast(e.message,true));return;}if(screen==="files"){try{await loadFiles()}catch(e){toast(e.message,true)}}if(screen==="settings"&&state.user.role==="owner"){savedBackups=await api("/api/backups").catch(()=>[]);}if(screen==="settings"&&admin()){try{audits=await api("/api/audit")}catch(e){toast(e.message,true)}}render();if(screen==="settings")loadBots().catch(()=>{});return;}
  const chatEl=event.target.closest("[data-chat]");
  if(chatEl){try{await enterChat(Number(chatEl.dataset.chat))}catch(e){toast(e.message,true)}return;}
  const btn=event.target.closest("[data-action]");
@@ -447,6 +508,14 @@ document.addEventListener("click",async event=>{
    case "approve-call":case "allow-workspace":case "deny-call":{const chat=chatId;btn.disabled=true;
     const d=await api("/api/tool-calls/"+id+"/decision",{method:"POST",body:JSON.stringify({approve:action!=="deny-call",allow_workspace:action==="allow-workspace"})});
     if(d.remaining)await reloadChat(chat);else await streamRun(chat,"resume");break;}
+   case "cancel-restore":restoreCheck=null;render();break;
+   case "create-work":workOpen=null;workEdit=true;render();break;
+   case "open-work":workOpen=await api("/api/work/"+id);render();break;
+   case "close-work":workOpen=null;render();await loadWork();break;
+   case "edit-work":workEdit=true;render();break;
+   case "cancel-work":workEdit=false;render();break;
+   case "delete-work":if(confirm("Permanently delete this item and its history?")){await api("/api/work/"+workOpen.id,{method:"DELETE"});workOpen=null;workEdit=false;render();await loadWork();}break;
+   case "start-work":{const i=workOpen;btn.disabled=true;await startAgent(Number($("#work-agent").value));const box=$("#message-form textarea");if(box){box.value="Work on item #"+i.id+": "+i.title+(i.details?"\n\n"+i.details:"");box.focus();}break;}
    case "delete-file":if(confirm("Permanently delete "+btn.dataset.path+"?")){await api("/api/files?path="+encodeURIComponent(btn.dataset.path),{method:"DELETE"});await loadFiles();}break;
    case "start-agent":await startAgent(id);break;
    case "open-chat":await enterChat(id);break;
@@ -505,6 +574,26 @@ document.addEventListener("submit",async event=>{
  try{
   if(form.id==="auth-form"){
    await api(state.claimed?"/api/login":"/api/bootstrap",{method:"POST",body:JSON.stringify(body)});screen="home";await refresh();await openLink();
+  }else if(form.id==="backup-form"){
+   submit.textContent="Preparing…";
+   try{
+    const r=await fetch("/api/backup",{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json","x-csrf-token":state.csrf},body:JSON.stringify({password:body.password,name:body.name||""})});
+    if(!r.ok){const d=await r.json().catch(()=>({}));throw Error(typeof d.detail==="string"?d.detail:"The backup failed ("+r.status+")");}
+    const link=document.createElement("a");link.href=URL.createObjectURL(await r.blob());link.download=r.headers.get("content-disposition")?.match(/filename="([^"]+)"/)?.[1]||"mallardbot-backup.tar.gz";
+    document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(link.href),60000);form.reset();toast("Backup downloaded. Store it somewhere safe.");
+   }finally{submit.textContent="Download backup";}
+  }else if(form.id==="restore-form"){
+   const r=restoreCheck,used=!!state.user;
+   if(used&&!confirm("Replace everything in this MallardBot with the backup? Everyone is signed out."))return;
+   restoreCheck={busy:"Restoring. Keep this page open…"};render();
+   try{const d=await api("/api/restore",{method:"POST",body:JSON.stringify({upload:r.upload,password:body.password||""})});
+    restoreCheck=null;chatData=null;chatId=null;screen="home";await refresh();toast("Restored. Sign in with an account from the backup."+(d.saved?" The previous state is saved on the server.":""));
+   }catch(e){restoreCheck=state.claimed&&!state.user?null:r;render();throw e;}
+  }else if(form.id==="work-form"){
+   const d=await api(workOpen?"/api/work/"+workOpen.id:"/api/work",{method:workOpen?"PUT":"POST",body:JSON.stringify({...body,agent_id:body.agent_id?Number(body.agent_id):null,version:workOpen?.version??null})});
+   workOpen=d;workEdit=false;render();toast("Work item saved");
+  }else if(form.id==="note-form"){
+   workOpen=await api("/api/work/"+workOpen.id+"/notes",{method:"POST",body:JSON.stringify(body)});render();
   }else if(form.id==="memory-form"){
    await api("/api/agents/"+memoryEdit.id+"/memory",{method:"PUT",body:JSON.stringify({...body,previous:memoryEdit.content})});memoryEdit=null;await refresh();toast(body.content.trim()?"Memory saved":"Memory deleted");
   }else if(form.id==="agent-form"){
@@ -569,6 +658,12 @@ document.addEventListener("change",async event=>{
   if(el.id==="b-kind")document.querySelectorAll("[data-bot]").forEach(x=>x.hidden=x.dataset.bot!==el.value);
   if(el.id==="notify-connector"){const v=el.value?Number(el.value):null;await api("/api/profile/notifications",{method:"PUT",body:JSON.stringify({connector_id:v})});state.notify_connector_id=v;toast("Notifications updated");}
   if(el.id==="s-kind")document.querySelectorAll("[data-kind]").forEach(x=>x.hidden=x.dataset.kind!==el.value);
+  if(el.id==="restore-file"&&el.files[0])await checkRestore(el.files[0]);
+  if(el.dataset.rule){
+   const repo=el.closest("[data-repo]").dataset.repo;
+   try{const d=await api("/api/repositories/"+repo+"/rules",{method:"PUT",body:JSON.stringify({rules:{[el.dataset.rule]:el.value}})});Object.assign(repos.find(r=>r.repo===repo),d);toast("Rule saved for "+repo);}
+   catch(e){el.value=repos.find(r=>r.repo===repo).rules[el.dataset.rule];throw e;}
+  }
   if(el.id==="chat-picker"&&el.value)await enterChat(Number(el.value));
   if(el.id==="file-upload"){
    for(const f of el.files){

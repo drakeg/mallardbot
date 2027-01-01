@@ -7,6 +7,7 @@ Versioning follows Semantic Versioning. MVP target is **0.1.0** after browser wo
 - v0.4.0 candidate: agent handoffs, outbound connectors (webhook, Slack, Discord, email) and notifications.
 - v0.5.0 candidate: MCP tool connections with admin grants and per-call approval, provider readiness tests with clearer failure and retry messages, agent-proposed memory with delete, and migration 0008. Includes everything listed as unreleased below.
 - v0.6.0 candidate: personal OAuth sign-in to MCP servers, webhook triggers, Telegram and Discord bots, private GitHub repositories with status, diff and branch tools, password recovery from the server, and migration 0009.
+- v0.7.0 candidate: commit, push and pull request tools with approval of the exact change, rules for each repository, shared work items, backup and restore from the browser, sturdier Telegram and Discord delivery, and migration 0010.
 - v1.0.0 planned: validated production deployment, backups, compatibility and security.
 
 - Unreleased: actionable model discovery errors, deduplicated model IDs and provider-specific discovery results.

@@ -21,7 +21,7 @@ SHOTS = os.getenv("MALLARDBOT_E2E_SHOTS")
 
 def ok(text): print("PASS", text, flush=True)
 
-def scenario(page, base_url, model, chat):
+def scenario(page, base_url, model, chat, data, clean):
     def nav(name): page.locator(f'.rail button[data-screen="{name}"]').click()
     def shot(name):
         if SHOTS: page.screenshot(path=f"{SHOTS}/{name}.png")
@@ -138,8 +138,29 @@ def scenario(page, base_url, model, chat):
         expect(page.locator(".approval-banner")).to_have_count(0)
         ok("approval preview, allow workspace for chat, automatic follow-up and revoke")
 
+        # A commit, with its diff, on a local stand-in for a clone.
+        repo = Path(data) / "workspaces/1/repositories/ex/pond"; repo.mkdir(parents=True)
+        for command in (["init", "-q", "-b", "main"], ["add", "."], ["-c", "user.name=T", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qm", "First"]):
+            (repo / "README.md").write_text("old line\n"); subprocess.run(["git", *command], cwd=repo, check=True)
+        (repo / "README.md").write_text("new line\n")
+        send('TOOL git_commit {"path":"repositories/ex/pond","message":"Improve the readme"}')
+        card = page.locator(".tool-card.pending", has_text="Commit repository changes")
+        expect(card).to_contain_text("What will be committed"); expect(card).to_contain_text("+new line"); expect(card).to_contain_text("Improve the readme"); expect(card.locator('[data-action="allow-workspace"]')).to_have_count(0); shot("commit-approval")
+        card.locator('button[data-action="approve-call"]').click(); expect(last).to_contain_text("Committed")
+        nav("files"); page.locator("[data-repo] summary").click(); rule = page.locator('[data-rule="commit"]'); rule.select_option("block"); expect(page.get_by_text("Rule saved for ex/pond")).to_be_visible(); shot("repository-rules")
+        nav("files"); expect(page.locator("[data-repo]")).to_contain_text("Custom rules"); page.locator("[data-repo] summary").click(); expect(rule).to_have_value("block")
+        page.locator(".chat-link").first.click(); send('TOOL git_commit {"path":"repositories/ex/pond","message":"Again"}'); expect(last).to_contain_text("rules for this repository")
+        ok("commit approval shows the diff; a repository rule blocks the next one")
+        send('TOOL work_add {"title":"Count the ducks","details":"Both shores"}'); expect(last).to_contain_text("Added #1")
+        nav("work"); expect(page.locator('[data-work="open"]')).to_contain_text("Count the ducks"); page.locator('button[data-action="open-work"]').click()
+        expect(page.locator("main")).to_contain_text("QA Assistant"); page.locator("#work-note").fill("North shore first"); page.locator('#note-form button').click(); expect(page.locator("main")).to_contain_text("North shore first"); shot("work-item")
+        page.locator('button[data-action="edit-work"]').click(); page.locator("#w-status").select_option("in_progress"); page.locator('#work-form button[type="submit"]').click(); expect(page.locator("main .pill").first).to_have_text("In progress")
+        page.locator('button[data-action="close-work"]').click(); expect(page.locator('[data-work="in_progress"]')).to_be_visible(); shot("work")
+        page.locator('button[data-action="open-work"]').click(); page.locator('button[data-action="start-work"]').click(); expect(page.locator("#message-form textarea")).to_have_value("Work on item #1: Count the ducks\n\nBoth shores")
+        send('TOOL work_update {"id":1,"note":"Counted 12","status":"done"}'); expect(last).to_contain_text("[done]")
+        nav("work"); expect(page.locator('[data-work="done"]')).to_contain_text("Count the ducks"); ok("work item shared between conversations")
         nav("files"); expect(page.locator(".listrow strong", has_text="notes.txt")).to_be_visible()
-        with page.expect_download() as d: page.get_by_role("link", name="Download").click()
+        with page.expect_download() as d: page.locator('a[download="notes.txt"]').click()
         assert Path(d.value.path()).read_text() == "<b>duck</b>"
         page.locator("#file-upload").set_input_files({"name": "upload.csv", "mimeType": "text/csv", "buffer": b"a,b"})
         expect(page.get_by_text("upload.csv")).to_be_visible()
@@ -280,7 +301,24 @@ def scenario(page, base_url, model, chat):
     nav("settings"); page.locator('[name="site_name"]').fill("Independent Workspace")
     page.locator('#settings-form button[type="submit"]').click()
     expect(page.locator(".brand").first).to_contain_text("Independent Workspace")
+    expect(page.get_by_text("Appearance saved")).to_be_visible()
     ok("persisted branding")
+    if not REAL:
+        nav("home"); nav("settings"); page.locator("#backup-password").fill("wrong-password-1"); page.locator('#backup-form button').click(); expect(page.get_by_text("That password is not correct")).to_be_visible()
+        page.locator("#backup-password").fill(password)
+        with page.expect_download() as d: page.locator('#backup-form button').click()
+        saved = Path(data).parent / (Path(data).name + ".tar.gz"); saved.write_bytes(Path(d.value.path()).read_bytes()); assert d.value.suggested_filename.startswith("mallardbot-backup-")
+        nav("home"); nav("settings"); page.locator("#backup summary").click(); page.locator("#restore-file").set_input_files({"name": "junk.tar.gz", "mimeType": "application/gzip", "buffer": b"junk"}); expect(page.get_by_text("not a MallardBot backup")).to_be_visible()
+        page.locator("#restore-file").set_input_files(saved); expect(page.locator("#restore-form")).to_contain_text("is complete"); page.locator("#restore-form").scroll_into_view_if_needed(); shot("restore")
+        page.locator("#restore-password").fill(password); page.once("dialog", lambda x: x.accept()); page.locator('#restore-form button[type="submit"]').click()
+        expect(page.get_by_text("Welcome back.")).to_be_visible(timeout=40000)
+        page.locator("#username").fill("browserowner"); page.locator("#password").fill(password); page.locator("#auth-form button").click(); expect(page.get_by_text("Welcome to Independent Workspace")).to_be_visible()
+        nav("settings"); expect(page.locator("#backup-name option")).to_have_count(2)
+        fresh = page.context.browser.new_page(); fresh.goto(clean); fresh.get_by_text("Moving from another MallardBot?").click(); fresh.locator("#restore-file").set_input_files(saved)
+        if SHOTS: expect(fresh.locator("#restore-form")).to_be_visible(); fresh.screenshot(path=f"{SHOTS}/restore-setup.png")
+        fresh.locator('#restore-form button[type="submit"]').click(); expect(fresh.get_by_text("Welcome back.")).to_be_visible(timeout=40000)
+        fresh.locator("#username").fill("browserowner"); fresh.locator("#password").fill(password); fresh.locator("#auth-form button").click(); expect(fresh.get_by_text("Welcome to Independent Workspace")).to_be_visible(); fresh.close(); saved.unlink()
+        ok("backup download, restore over this installation and into a new one")
     nav("users"); page.locator('#user-form [name="username"]').fill("tester")
     page.locator('#user-form [name="password"]').fill("testing-safe-password-456")
     page.locator('#user-form button[type="submit"]').click()
@@ -304,7 +342,9 @@ def scenario(page, base_url, model, chat):
 def main():
     base_url, model = (REAL, os.getenv("MALLARDBOT_E2E_MODEL", "qwen3:4b")) if REAL else (serve().url, "fake-model")
     chat = serve_chat()
-    with tempfile.TemporaryDirectory(prefix="mallardbot-browser-") as data:
+    with tempfile.TemporaryDirectory(prefix="mallardbot-browser-") as data, tempfile.TemporaryDirectory(prefix="mallardbot-browser-") as second:
+        clean = f"http://127.0.0.1:{PORT + 1}"  # An unclaimed installation, to restore into.
+        other = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(PORT + 1), "--log-level", "warning"], cwd=ROOT, env={**os.environ, "MALLARDBOT_DATA_DIR": second, "DATABASE_URL": "", "MALLARDBOT_TELEGRAM_API": chat.url})
         proc = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(PORT), "--log-level", "warning"],
             cwd=ROOT, env={**os.environ, "MALLARDBOT_DATA_DIR": data, "DATABASE_URL": "", "MALLARDBOT_TELEGRAM_API": chat.url})
         try:
@@ -317,11 +357,12 @@ def main():
                 page = browser.new_page(viewport={"width": 1366, "height": 900})
                 errors = []
                 page.on("pageerror", lambda e: errors.append(str(e)))
-                scenario(page, base_url, model, chat)
+                scenario(page, base_url, model, chat, data, clean)
                 assert not errors, errors
                 ok("no uncaught JS errors. BROWSER_SMOKE_SUCCESS")
                 browser.close()
         finally:
+            other.terminate(); other.wait(timeout=8)
             proc.terminate()
             try: proc.wait(timeout=8)
             except subprocess.TimeoutExpired: proc.kill()

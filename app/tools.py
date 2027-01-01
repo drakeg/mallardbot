@@ -5,6 +5,7 @@ tools marked needs_approval also require the chat owner to approve every call.
 """
 import asyncio
 import base64
+import hashlib
 import ipaddress
 import os
 import re
@@ -17,7 +18,7 @@ import socket
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from html.parser import HTMLParser
-from typing import Awaitable, Callable
+from typing import Annotated, Awaitable, Callable
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from .db import DATA_DIR
@@ -199,7 +200,7 @@ async def fetch_url(url: str) -> str:
                     raise ToolError(f"Redirected to a different site: {url[:500]}. Request that URL separately if needed.")
                 async with httpx.AsyncClient(timeout=FETCH_TIMEOUT, trust_env=False, follow_redirects=False) as client:
                     request = client.build_request("GET", parsed.copy_with(host=ip),
-                        headers={"Host": parsed.netloc.decode("ascii"), "User-Agent": "MallardBot/0.6", "Accept": "text/*, application/json"},
+                        headers={"Host": parsed.netloc.decode("ascii"), "User-Agent": "MallardBot/0.7", "Accept": "text/*, application/json"},
                         extensions={"sni_hostname": parsed.raw_host.decode("ascii")})
                     response = await client.send(request, stream=True)
                     try:
@@ -249,14 +250,14 @@ def repo_location(url):
         raise ToolError("Invalid repository name")
     return f"{GITHUB}/{owner}/{name}.git", f"repositories/{owner.lower()}/{name.lower()}"
 
-async def run_git(root, args, cwd, network=False, token="", timeout=GIT_TIMEOUT):
+async def run_git(root, args, cwd, network=False, token="", timeout=GIT_TIMEOUT, extra=None):
     """(exit code, output). Starts without any of the host's Git settings, keys or credentials."""
     git = shutil.which("git")
     if not git:
         raise ToolError("Git is not installed on the MallardBot server.")
     flags = list(GIT_FLAGS)
     env = {"PATH": os.defpath, "HOME": "/nonexistent", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_ATTR_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/false", "GIT_OPTIONAL_LOCKS": "0"}
+        "GIT_ATTR_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/false", "GIT_OPTIONAL_LOCKS": "0", **(extra or {})}
     if network:
         _, ip = await public_target(GITHUB)
         flags.append(f"http.curloptResolve=github.com:443:{f'[{ip}]' if ':' in ip else ip}")
@@ -340,11 +341,11 @@ def repository(user_id, path):
         raise ToolError("Managed repository not found.")
     return target, f"{GITHUB}/{parts[1]}/{parts[2]}.git"
 
-async def local_git(user_id, target, *args, ok=(0,)):
+async def local_git(user_id, target, *args, ok=(0,), error="Git could not read this repository.", extra=None):
     """Output of a command that stays on this server."""
-    code, output = await run_git(workspace(user_id), ["--git-dir", str(target / ".git"), "--work-tree", str(target), *args], target)
+    code, output = await run_git(workspace(user_id), ["--git-dir", str(target / ".git"), "--work-tree", str(target), *args], target, extra=extra)
     if code not in ok:
-        raise ToolError("Git could not read this repository.")
+        raise ToolError(error)
     return output
 
 def branch_name(value):
@@ -411,6 +412,139 @@ async def git_switch(user_id, path, branch, create=False):
     if code: raise ToolError("Git did not switch, usually because local changes would be lost. Review them with git_diff.")
     return f"{path} is now on {'the new local ' if create else ''}branch {branch}. GitHub was not changed."
 
+# Publishing: commit, push and pull request. Each has a prepare step that works out exactly what would
+# happen. The user approves that, and it is worked out again and compared before anything is done.
+
+@dataclass(frozen=True)
+class Prepared:
+    preview: str
+    data: dict
+
+    @property
+    def fingerprint(self):
+        return hashlib.sha256(repr(sorted(self.data.items())).encode()).hexdigest()
+
+MAX_PREVIEW = 14_000
+KNOWN_CONFIG = re.compile(r"(core|remote|branch|extensions)\..*", re.I | re.S)
+AHEAD = "GitHub has commits on this branch that are not in the workspace, so a push would not go through. Start a new branch with git_switch and push that."
+
+def clip(text):
+    return text if len(text) <= MAX_PREVIEW else text[:MAX_PREVIEW] + f"\n… cut here, {len(text) - MAX_PREVIEW:,} more characters are not shown. To review everything, deny this and ask for smaller commits."
+
+async def publishable(user_id, path):
+    """(folder, GitHub address, branch, commit). Refuses settings a clone does not have, which could run programs or redirect a push."""
+    target, address = repository(user_id, path)
+    names = await local_git(user_id, target, "config", "--file", str(target / ".git/config"), "--no-includes", "--name-only", "--list")
+    if any(not KNOWN_CONFIG.fullmatch(name) for name in names.split("\n") if name):
+        raise ToolError("This clone has unusual Git settings, so MallardBot will not publish from it. Remove it and clone it again.")
+    branch = (await local_git(user_id, target, "symbolic-ref", "--quiet", "--short", "HEAD", ok=(0, 1))).strip()
+    if not branch: raise ToolError("No branch is checked out. Use git_switch first.")
+    return target, address, branch_name(branch), (await local_git(user_id, target, "rev-parse", "--verify", "HEAD^{commit}")).strip()
+
+def author(user_id):
+    from .github import account
+    login = account(user_id)
+    return (login, f"{login}@users.noreply.github.com") if login else ("MallardBot user", "mallardbot@localhost")
+
+async def prepare_commit(user_id, args):
+    target, _, branch, head = await publishable(user_id, args.path)
+    for file in args.files: safe_path(user_id, f"{args.path.rstrip('/')}/{file}")
+    index = target / ".git" / f"mallardbot-index-{secrets.token_hex(6)}"  # The real index stays as it is until the commit is made.
+    extra = {"GIT_INDEX_FILE": str(index)}
+    try:
+        await local_git(user_id, target, "read-tree", "HEAD", extra=extra)
+        await local_git(user_id, target, "add", "--all", "--", *([f":(literal){f}" for f in args.files] or ["."]), extra=extra, error="Git could not add those files. Check that they exist and are not ignored by .gitignore.")
+        tree = (await local_git(user_id, target, "write-tree", extra=extra)).strip()
+    finally:
+        index.unlink(missing_ok=True)
+        index.with_name(index.name + ".lock").unlink(missing_ok=True)
+    if tree == (await local_git(user_id, target, "rev-parse", "HEAD^{tree}")).strip(): raise ToolError("There is nothing to commit.")
+    name, email = author(user_id)
+    diff = await local_git(user_id, target, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--stat", "--patch", head, tree)
+    return Prepared(clip(f"Branch: {branch}\nAuthor: {name} <{email}>\n\n{diff}"), {"branch": branch, "head": head, "tree": tree, "name": name, "email": email})
+
+async def git_commit(user_id, args, prepared):
+    target, _ = repository(user_id, args.path)
+    p = prepared.data
+    who = {f"GIT_{role}_{key}": value for role in ("AUTHOR", "COMMITTER") for key, value in (("NAME", p["name"]), ("EMAIL", p["email"]))}
+    # Built from the approved tree, so a file changed since then cannot slip in.
+    commit = (await local_git(user_id, target, "commit-tree", p["tree"], "-p", p["head"], "-m", args.message, extra=who, error="Git could not create the commit.")).strip()
+    await local_git(user_id, target, "update-ref", "-m", "commit: MallardBot", f"refs/heads/{p['branch']}", commit, p["head"], error="The branch changed meanwhile. Nothing was committed.")
+    await local_git(user_id, target, "read-tree", commit)
+    return f"Committed {commit[:10]} on {p['branch']} in {args.path}. It is only in the workspace until it is pushed."
+
+async def remote_state(user_id, target, address, branch):
+    """(default branch, {branch: commit}) on GitHub, for the given branch and the default one."""
+    found = {}
+    async def attempt(token):
+        code, found["text"] = await run_git(workspace(user_id), ["ls-remote", "--symref", "--", address, "HEAD", f"refs/heads/{branch}"], target, network=True, token=token)
+        return code
+    if await with_access(user_id, attempt):
+        raise ToolError("Could not reach the repository on GitHub. A private one needs your GitHub token, under Settings.")
+    default, heads = "", {}
+    for line in found["text"].splitlines():
+        value, _, name = line.partition("\t")
+        if name == "HEAD" and value.startswith("ref: refs/heads/"): default = value.removeprefix("ref: refs/heads/")
+        elif name.startswith("refs/heads/"): heads[name.removeprefix("refs/heads/")] = value
+    return default, heads
+
+def need_token(user_id):
+    from .github import token
+    own = token(user_id)
+    if not own: raise ToolError("Connect a GitHub token under Settings, Your connected accounts. It needs Contents and Pull requests access, both read and write.")
+    return own
+
+async def prepare_push(user_id, args):
+    target, address, branch, head = await publishable(user_id, args.path)
+    need_token(user_id)
+    default, heads = await remote_state(user_id, target, address, branch)
+    if branch == default or not default: raise ToolError(f"{branch} is the repository's main branch, and MallardBot does not push to it. Use git_switch with create to start a new branch (your commits come along), then push that.")
+    there = heads.get(branch, "")
+    if there == head: raise ToolError(f"{branch} on GitHub already has these commits.")
+    if there:
+        code, _ = await run_git(workspace(user_id), ["--git-dir", str(target / ".git"), "merge-base", "--is-ancestor", there, head], target)
+        if code: raise ToolError(AHEAD)
+    since = ["^" + there] if there else ["--not", "--remotes=origin"]
+    commits = (await local_git(user_id, target, "rev-list", "--topo-order", head, *since)).split()
+    if commits:
+        log = await local_git(user_id, target, "log", "--no-color", "--topo-order", "--format=%h %an: %s", head, *since)
+        base = there
+        if not base:  # The last commit that is not new, if this clone goes back that far.
+            code, found = await run_git(workspace(user_id), ["--git-dir", str(target / ".git"), "rev-parse", "--verify", "--quiet", commits[-1] + "^"], target)
+            base = found.strip() if code == 0 else ""
+        diff = await local_git(user_id, target, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--stat", "--patch", base, head) if base else ""
+    else: log, diff = "No new commits. This only creates the branch on GitHub.\n", ""
+    return Prepared(clip(f"To: {address}\nBranch: {branch} ({'update' if there else 'new on GitHub'})\n\nCommits:\n{log}\n{diff}"), {"branch": branch, "head": head, "there": there, "address": address})
+
+async def git_push(user_id, args, prepared):
+    target, _ = repository(user_id, args.path)
+    p = prepared.data
+    # Never forced: GitHub refuses it if the branch moved on.
+    code, output = await run_git(workspace(user_id), ["--git-dir", str(target / ".git"), "-c", "push.gpgSign=false", "-c", "push.followTags=false", "push", "--porcelain", "--no-verify", "--recurse-submodules=no",
+        "--", p["address"], f"{p['head']}:refs/heads/{p['branch']}"], target, network=True, token=need_token(user_id), timeout=CLONE_TIMEOUT)
+    if code:
+        reason = re.search(r"^!\t[^\t]*\t\[[^\]]*\] ?\(?([^\n]{0,300}?)\)?$", output, re.M)
+        raise ToolError(f"GitHub refused the push: {reason[1]}" if reason and reason[1] else "GitHub refused the push. Check that your token has read and write Contents access to this repository and has not expired.")
+    await run_git(workspace(user_id), ["--git-dir", str(target / ".git"), "update-ref", f"refs/remotes/origin/{p['branch']}", p["head"]], target)
+    return f"Pushed {p['branch']} ({p['head'][:10]}) to GitHub. Use git_open_pr to ask for it to be merged."
+
+async def prepare_pr(user_id, args):
+    target, address, branch, head = await publishable(user_id, args.path)
+    need_token(user_id)
+    default, heads = await remote_state(user_id, target, address, branch)
+    base = branch_name(args.base) if args.base else default
+    if not base: raise ToolError("GitHub did not say which branch is the main one. Name it in base.")
+    if branch == base: raise ToolError(f"A pull request needs a branch other than {base}. Use git_switch with create, then commit and push.")
+    if branch not in heads: raise ToolError(f"{branch} is not on GitHub yet. Use git_push first.")
+    if heads[branch] != head: raise ToolError(f"{branch} on GitHub differs from the workspace. Use git_push first.")
+    log = await local_git(user_id, target, "log", "-1", "--no-color", "--format=%h %an: %s", head)
+    return Prepared(f"Repository: {address}\nMerge {branch} into {base}{' (draft)' if args.draft else ''}\nNewest commit: {log}", {"branch": branch, "base": base, "head": head, "address": address})
+
+async def git_open_pr(user_id, args, prepared):
+    from .github import open_pull_request
+    p = prepared.data
+    return await open_pull_request(need_token(user_id), p["address"].removeprefix(GITHUB + "/").removesuffix(".git"), p["branch"], p["base"], args.title, args.body, args.draft)
+
 def remove_repository(user_id, path):
     target, _ = repository(user_id, path)
     shutil.rmtree(target)
@@ -439,6 +573,27 @@ class DiffArgs(RepoArgs):
 class SwitchArgs(RepoArgs):
     branch: str = Field(min_length=1, max_length=200, description="Branch to work on")
     create: bool = Field(default=False, description="true starts a new local branch from the current one")
+
+class CommitArgs(RepoArgs):
+    message: str = Field(min_length=1, max_length=5000, pattern=r"\S", description="Commit message: a short summary line, then details if useful")
+    files: list[Annotated[str, Field(min_length=1, max_length=300)]] = Field(default=[], max_length=100, description="Files inside the repository to commit, including deleted ones. Leave empty for every change")
+class PullRequestArgs(RepoArgs):
+    title: str = Field(min_length=1, max_length=250, pattern=r"\S", description="Pull request title")
+    body: str = Field(default="", max_length=20_000, description="What changed and why, in Markdown")
+    base: str = Field(default="", max_length=200, description="Branch to merge into. Leave empty for the repository's main branch")
+    draft: bool = Field(default=False, description="true opens it as a draft")
+
+class WorkListArgs(Args):
+    status: str = Field(default="", pattern=r"^(|open|in_progress|blocked|done)$", description="Only items with this status: open, in_progress, blocked or done. Leave empty for everything unfinished")
+class WorkReadArgs(Args):
+    id: int = Field(ge=1, le=2_000_000_000, description="Work item number")
+class WorkAddArgs(Args):
+    title: str = Field(min_length=1, max_length=200, pattern=r"\S", description="Short title")
+    details: str = Field(default="", max_length=8000, description="What is needed, and anything another agent must know")
+    agent: str = Field(default="", max_length=80, description="Name of the agent it is meant for, if any")
+class WorkUpdateArgs(WorkReadArgs):
+    note: str = Field(min_length=1, max_length=4000, pattern=r"\S", description="What was done, found or decided")
+    status: str = Field(default="", pattern=r"^(|open|in_progress|blocked|done)$", description="New status, or empty to keep it")
 
 class HandoffArgs(Args):
     agent: str = Field(max_length=100, description="Name of the agent to hand the conversation to")
@@ -487,7 +642,8 @@ class Tool:
     description: str
     args: type[Args]
     needs_approval: bool
-    run: Callable[[int, Args], Awaitable[str]] | None
+    run: Callable[..., Awaitable[str]] | None
+    prepare: Callable[[int, Args], Awaitable[Prepared]] | None = None  # Approval then covers exactly what this returned, and run receives it.
 
     def validate(self, arguments):
         try:
@@ -508,6 +664,14 @@ HAND_OFF = Tool("hand_off", "Hand off to another agent", "Pass this conversation
 # The runner carries this one out too, because memory belongs to one user and one agent.
 REMEMBER = Tool("remember", "Save to memory", "Add one lasting fact or preference to the user's memory for this agent. Use it when the user asks you to remember something. The user must approve. Never save secrets.", RememberArgs, True, None)
 
+# These too: each change records the agent and conversation it came from. Items are private to the user, so they need no approval.
+WORK_TOOLS = (
+    Tool("work_list", "List work items", "List the user's shared work items. Every agent and conversation of this user sees the same list.", WorkListArgs, False, None),
+    Tool("work_read", "Read a work item", "Read one shared work item with its details and history.", WorkReadArgs, False, None),
+    Tool("work_add", "Add work items", "Add a shared work item, for follow-up in another conversation or by another agent.", WorkAddArgs, False, None),
+    Tool("work_update", "Update work items", "Add a note to a shared work item, and change its status if needed.", WorkUpdateArgs, False, None),
+)
+
 # Explicit allowlist: new tools are never automatically covered.
 WORKSPACE_AUTO_TOOLS = frozenset({"git_clone", "write_file"})
 
@@ -522,7 +686,11 @@ REGISTRY = {t.name: t for t in (
     Tool("git_diff", "Show repository changes", "Show the changes in a cloned repository since its last commit, or compared with another local branch. No additional approval is needed.", DiffArgs, False, _git_diff),
     Tool("git_branches", "List repository branches", "List a cloned repository's branches, in the workspace and on GitHub. No additional approval is needed.", RepoArgs, False, _git_branches),
     Tool("git_switch", "Switch repository branches", "Switch a cloned repository to another branch, downloading it if needed, or start a new local branch. The app handles the required approval. Never changes GitHub.", SwitchArgs, True, _git_switch),
+    Tool("git_commit", "Commit repository changes", "Commit changes in a cloned repository to its current branch. Call it alone, after your file changes are finished. The user sees the full diff and must approve. Stays in the workspace until pushed.", CommitArgs, True, git_commit, prepare_commit),
+    Tool("git_push", "Push to GitHub", "Push the current branch of a cloned repository to GitHub. Call it alone, after committing. The user must approve. Never forces, and never pushes to the repository's main branch: work on another branch.", RepoArgs, True, git_push, prepare_push),
+    Tool("git_open_pr", "Open pull requests", "Open a GitHub pull request for the current branch of a cloned repository. Call it alone, after pushing. The user must approve. Returns its address.", PullRequestArgs, True, git_open_pr, prepare_pr),
     Tool("git_remove", "Remove cloned repositories", "Delete a local cloned repository and all local changes. Requires approval. Does not modify GitHub.", PathArgs, True, _remove_repo),
     Tool("send_message", "Send messages", "Send a message to a destination the administrator configured. The user must approve.", SendArgs, True, _send),
     REMEMBER,
+    *WORK_TOOLS,
 )}
